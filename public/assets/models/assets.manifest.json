@@ -1,0 +1,93 @@
+{
+  "assets": [
+    {
+      "id": "bot_chassis",
+      "path": "/assets/models/bot_chassis.glb",
+      "triangles": 280,
+      "sockets": [
+        "SOCKET_HEAD",
+        "SOCKET_LEFT_ARM",
+        "SOCKET_RIGHT_ARM",
+        "SOCKET_BACK"
+      ]
+    },
+    {
+      "id": "part_sensor_thermal",
+      "path": "/assets/models/part_sensor_thermal.glb",
+      "triangles": 116,
+      "sockets": []
+    },
+    {
+      "id": "part_sensor_material",
+      "path": "/assets/models/part_sensor_material.glb",
+      "triangles": 112,
+      "sockets": []
+    },
+    {
+      "id": "part_cpu_tactical",
+      "path": "/assets/models/part_cpu_tactical.glb",
+      "triangles": 120,
+      "sockets": []
+    },
+    {
+      "id": "part_module_shield",
+      "path": "/assets/models/part_module_shield.glb",
+      "triangles": 56,
+      "sockets": []
+    },
+    {
+      "id": "part_module_heavy_arm",
+      "path": "/assets/models/part_module_heavy_arm.glb",
+      "triangles": 88,
+      "sockets": []
+    },
+    {
+      "id": "boy_base",
+      "path": "/assets/models/boy_base.glb",
+      "triangles": 292,
+      "sockets": []
+    },
+    {
+      "id": "enemy_patrol",
+      "path": "/assets/models/enemy_patrol.glb",
+      "triangles": 160,
+      "sockets": []
+    },
+    {
+      "id": "enemy_guardian",
+      "path": "/assets/models/enemy_guardian.glb",
+      "triangles": 180,
+      "sockets": []
+    },
+    {
+      "id": "prop_ruin",
+      "path": "/assets/models/prop_ruin.glb",
+      "triangles": 72,
+      "sockets": []
+    },
+    {
+      "id": "prop_tree",
+      "path": "/assets/models/prop_tree.glb",
+      "triangles": 116,
+      "sockets": []
+    },
+    {
+      "id": "prop_rock",
+      "path": "/assets/models/prop_rock.glb",
+      "triangles": 60,
+      "sockets": []
+    },
+    {
+      "id": "loot_core",
+      "path": "/assets/models/loot_core.glb",
+      "triangles": 68,
+      "sockets": []
+    },
+    {
+      "id": "camp_fire",
+      "path": "/assets/models/camp_fire.glb",
+      "triangles": 210,
+      "sockets": []
+    }
+  ]
+}
