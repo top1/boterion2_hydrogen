@@ -1,0 +1,9 @@
+node_modules/
+dist/
+artifacts/
+.worktrees/
+.env
+.env.local
+*.log
+playwright-report/
+test-results/
