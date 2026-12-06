@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "lint:arch": "node tools/lint-arch.mjs",
     "test": "vitest run",
+    "test:e2e": "playwright test",
     "sim:smoke": "tsx tools/sim-smoke.ts",
     "ai:playtest": "tsx tools/ai-playtest.ts",
     "verify:visual": "node tools/verify-visual.mjs",

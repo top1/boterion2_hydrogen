@@ -530,15 +530,24 @@ interface TransientFx {
 export class WorldMesh {
   public readonly root: THREE.Group;
   private readonly dynamicLayer: THREE.Group;
+  private readonly beaconLayer: THREE.Group;
+  private readonly visorLayer: THREE.Group;
+  private readonly decoyMesh: THREE.Group;
+  private readonly dashRing: THREE.Mesh;
   private readonly boyGroup: THREE.Group;
   private readonly flameA: THREE.Mesh;
   private readonly flameB: THREE.Mesh;
   private campfireGroup: THREE.Group;
 
   private readonly lootMap = new Map<string, { root: THREE.Group; spinner: THREE.Object3D }>();
-  private readonly hardwareMap = new Map<string, { root: THREE.Group; crystal: THREE.Object3D }>();
+  private readonly hardwareMap = new Map<
+    string,
+    { root: THREE.Group; crystal: THREE.Object3D; pickup: HardwarePickup }
+  >();
   private readonly hazardRings: Array<{ pulseRing: THREE.Mesh; phase: number }> = [];
   private readonly beaconDiamonds: THREE.Mesh[] = [];
+  private readonly visorCones = new Map<string, THREE.Mesh>();
+  private readonly visorPings = new Map<string, THREE.Mesh>();
   private readonly enemyMap = new Map<
     string,
     {
@@ -561,6 +570,54 @@ export class WorldMesh {
     this.dynamicLayer = new THREE.Group();
     this.dynamicLayer.name = "world_dynamic_layer";
     this.root.add(this.dynamicLayer);
+
+    this.beaconLayer = new THREE.Group();
+    this.beaconLayer.name = "world_beacon_layer";
+    this.root.add(this.beaconLayer);
+
+    this.visorLayer = new THREE.Group();
+    this.visorLayer.name = "world_visor_layer";
+    this.visorLayer.visible = false;
+    this.root.add(this.visorLayer);
+
+    this.decoyMesh = new THREE.Group();
+    this.decoyMesh.name = "emp_decoy";
+    this.decoyMesh.visible = false;
+    addMesh(
+      this.decoyMesh,
+      new THREE.OctahedronGeometry(0.3, 0),
+      makeFlatMat(PALETTE.techCyan, { emissive: PALETTE.techCyan, emissiveIntensity: 2.0 }),
+      [0, 0.45, 0]
+    );
+    addMesh(
+      this.decoyMesh,
+      new THREE.RingGeometry(0.8, 1.0, 24),
+      new THREE.MeshBasicMaterial({
+        color: PALETTE.techCyan,
+        transparent: true,
+        opacity: 0.65,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+      [0, 0.08, 0],
+      [-Math.PI / 2, 0, 0],
+      false
+    );
+    this.root.add(this.decoyMesh);
+
+    this.dashRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.45, 0.72, 18),
+      new THREE.MeshBasicMaterial({
+        color: PALETTE.techShield,
+        transparent: true,
+        opacity: 0.75,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    this.dashRing.rotation.x = -Math.PI / 2;
+    this.dashRing.visible = false;
+    this.root.add(this.dashRing);
 
     // Static Camp Shelter & Campfire
     this.root.add(createShelterMesh());
@@ -627,10 +684,24 @@ export class WorldMesh {
       this.dynamicLayer.remove(child);
       disposeTree(child);
     }
+    while (this.beaconLayer.children.length > 0) {
+      const child = this.beaconLayer.children[0];
+      if (!child) break;
+      this.beaconLayer.remove(child);
+      disposeTree(child);
+    }
+    while (this.visorLayer.children.length > 0) {
+      const child = this.visorLayer.children[0];
+      if (!child) break;
+      this.visorLayer.remove(child);
+      disposeTree(child);
+    }
     this.lootMap.clear();
     this.hardwareMap.clear();
     this.hazardRings.length = 0;
     this.beaconDiamonds.length = 0;
+    this.visorCones.clear();
+    this.visorPings.clear();
     this.enemyMap.clear();
 
     // 1. Terrain & Zone Rings
@@ -651,11 +722,25 @@ export class WorldMesh {
       this.lootMap.set(loot.id, entry);
     }
 
-    // 4. Hardware Pickups
+    // 4. Hardware Pickups + Visor Ping pillars
     for (const pickup of world.hardwarePickups) {
       const entry = createHardwarePickupMesh(pickup);
       this.dynamicLayer.add(entry.root);
-      this.hardwareMap.set(pickup.id, entry);
+      this.hardwareMap.set(pickup.id, { ...entry, pickup });
+
+      const pingMat = new THREE.MeshBasicMaterial({
+        color: PALETTE.techCyan,
+        transparent: true,
+        opacity: 0.35,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const ping = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 5.5, 10, 1, true), pingMat);
+      ping.position.set(pickup.x, 2.75, pickup.z);
+      ping.visible = !pickup.collected;
+      this.visorLayer.add(ping);
+      this.visorPings.set(pickup.id, ping);
     }
 
     // 5. Hazard Zones
@@ -666,13 +751,9 @@ export class WorldMesh {
     });
 
     // 6. Beacons
-    for (const beacon of world.beacons) {
-      const entry = createBeaconMesh(beacon);
-      this.dynamicLayer.add(entry.root);
-      this.beaconDiamonds.push(entry.diamond);
-    }
+    this.rebuildBeacons(world.beacons);
 
-    // 7. Enemies
+    // 7. Enemies + Visor Sight Cones
     for (const enemy of world.enemies) {
       const entry = createEnemyGreybox(enemy);
       this.dynamicLayer.add(entry.root);
@@ -681,6 +762,25 @@ export class WorldMesh {
         lastX: enemy.x,
         lastZ: enemy.z,
       });
+
+      const coneGeom = new THREE.CircleGeometry(
+        enemy.sightRadius,
+        18,
+        -Math.PI / 2 - Math.PI / 5,
+        (Math.PI / 5) * 2
+      );
+      coneGeom.rotateX(-Math.PI / 2);
+      const coneMat = new THREE.MeshBasicMaterial({
+        color: PALETTE.dangerRed,
+        transparent: true,
+        opacity: 0.2,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const cone = new THREE.Mesh(coneGeom, coneMat);
+      cone.position.set(enemy.x, 0.08, enemy.z);
+      this.visorLayer.add(cone);
+      this.visorCones.set(enemy.id, cone);
     }
 
     this.dynamicUpgradePromise = this.tryUpgradeDynamicAssets(epoch, obsAssets, world);
@@ -727,6 +827,86 @@ export class WorldMesh {
           slot.spinner.add(glb);
         }
       }
+    }
+  }
+
+  private rebuildBeacons(beacons: readonly Beacon[]): void {
+    while (this.beaconLayer.children.length > 0) {
+      const child = this.beaconLayer.children[0];
+      if (!child) break;
+      this.beaconLayer.remove(child);
+      disposeTree(child);
+    }
+    this.beaconDiamonds.length = 0;
+
+    for (const beacon of beacons) {
+      const entry = createBeaconMesh(beacon);
+      this.beaconLayer.add(entry.root);
+      this.beaconDiamonds.push(entry.diamond);
+    }
+  }
+
+  public syncWorldEntities(world: WorldState): void {
+    for (const loot of world.lootNodes) {
+      const entry = this.lootMap.get(loot.id);
+      if (entry) {
+        entry.root.visible = !loot.collected;
+      }
+    }
+    for (const pickup of world.hardwarePickups) {
+      const entry = this.hardwareMap.get(pickup.id);
+      if (entry) {
+        entry.root.visible = !pickup.collected;
+      }
+      const ping = this.visorPings.get(pickup.id);
+      if (ping) {
+        ping.visible = !pickup.collected;
+      }
+    }
+    this.rebuildBeacons(world.beacons);
+  }
+
+  public updateDayVisuals(params: {
+    visorActive: boolean;
+    boyPos: { x: number; z: number };
+    boyDashing: boolean;
+    decoyPos: { x: number; z: number } | null;
+    enemies: Array<{ id: string; x: number; z: number; rotY: number; alert: boolean }>;
+    elapsed: number;
+  }): void {
+    this.visorLayer.visible = params.visorActive;
+    for (const enemy of params.enemies) {
+      const entry = this.enemyMap.get(enemy.id);
+      if (entry) {
+        entry.root.position.set(enemy.x, 0, enemy.z);
+        entry.root.rotation.y = enemy.rotY;
+        const ringMat = entry.alertRing.material;
+        if (ringMat instanceof THREE.MeshBasicMaterial) {
+          ringMat.opacity = enemy.alert ? 0.85 : 0.25;
+        }
+        entry.alertRing.scale.setScalar(enemy.alert ? 1.25 : 1.0);
+      }
+      const cone = this.visorCones.get(enemy.id);
+      if (cone) {
+        cone.position.set(enemy.x, 0.08, enemy.z);
+        cone.rotation.y = enemy.rotY;
+      }
+    }
+
+    if (params.decoyPos) {
+      this.decoyMesh.visible = true;
+      this.decoyMesh.position.set(params.decoyPos.x, 0, params.decoyPos.z);
+      this.decoyMesh.rotation.y = params.elapsed * 3.5;
+    } else {
+      this.decoyMesh.visible = false;
+    }
+
+    if (params.boyDashing) {
+      this.dashRing.visible = true;
+      this.dashRing.position.set(params.boyPos.x, 0.12, params.boyPos.z);
+      this.dashRing.scale.setScalar(1 + Math.sin(params.elapsed * 24) * 0.15);
+    } else {
+      this.dashRing.visible = false;
     }
   }
 

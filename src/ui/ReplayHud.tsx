@@ -9,6 +9,7 @@ interface ReplayHudProps {
   onSkip: () => void;
   onRestart: () => void;
   onSeekFrame: (frameIndex: number) => void;
+  onOpenMorningReport?: () => void;
 }
 
 const EVENT_LABELS: Record<ReplayEvent["type"], { label: string; tone: string }> = {
@@ -29,6 +30,7 @@ export function ReplayHud({
   onSkip,
   onRestart,
   onSeekFrame,
+  onOpenMorningReport,
 }: ReplayHudProps) {
   const activeRule = script.rules.find((r) => r.id === snapshot.activeRuleId);
   const hpColor =
@@ -110,9 +112,19 @@ export function ReplayHud({
           <button type="button" className="btn" onClick={onRestart}>
             Reset
           </button>
-          <button type="button" className="btn warm" onClick={onSkip}>
+          <button type="button" className="btn warm" onClick={onSkip} data-testid="replay-skip-btn">
             Skip
           </button>
+          {onOpenMorningReport && (
+            <button
+              type="button"
+              className="btn primary"
+              onClick={onOpenMorningReport}
+              data-testid="open-morning-report-btn"
+            >
+              Morgenbericht
+            </button>
+          )}
         </div>
       </div>
 

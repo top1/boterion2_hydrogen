@@ -1,6 +1,7 @@
-import { HardwareId, NightResult, WorldState } from "../contracts";
+import { GadgetId, HardwareId, NightResult, Vec2, WorldState } from "../contracts";
 import { hasExternalAssetManifest } from "./asset-loader";
 import { BotRig } from "./bot-rig";
+import { DayController, DayHudSnapshot } from "./day-controller";
 import { ReplayHudSnapshot, ReplayPlayer, ReplaySpeed } from "./replay-player";
 import { SceneRig, createSceneRig } from "./scene-setup";
 import { WorldMesh } from "./world-mesh";
@@ -20,6 +21,18 @@ export interface GameViewerController {
   getMode(): ViewerMode;
   setHardware(installed: HardwareId[]): Promise<void>;
   loadScenario(world: WorldState, nightResult: NightResult): void;
+  syncWorld(
+    world: WorldState,
+    unlockedGadgets: readonly GadgetId[],
+    options?: { resetActorsToCamp?: boolean }
+  ): void;
+  setDayInputEnabled(enabled: boolean): void;
+  setDayNotice(message: string): void;
+  triggerPlaceBeacon(): void;
+  triggerSalvageNearby(): boolean;
+  triggerDash(): boolean;
+  triggerDecoy(): boolean;
+  subscribeDayHud(listener: (snapshot: DayHudSnapshot) => void): () => void;
   playReplay(): void;
   pauseReplay(): void;
   toggleReplay(): void;
@@ -40,15 +53,22 @@ export async function createGameViewer(
   initialOptions?: {
     mode?: ViewerMode;
     installedHardware?: HardwareId[];
+    unlockedGadgets?: GadgetId[];
     world?: WorldState;
     nightResult?: NightResult;
     autoStartReplay?: boolean;
+    onPlaceBeacon?: (pos: Vec2) => void;
+    onSalvageHardware?: (hardwareId: HardwareId) => void;
   }
 ): Promise<GameViewerController> {
   const sceneRig: SceneRig = createSceneRig(container);
   const worldMesh = new WorldMesh();
   const botRig = await BotRig.create();
   const replayPlayer = new ReplayPlayer(botRig, worldMesh);
+  const dayController = new DayController({
+    onPlaceBeacon: (pos) => initialOptions?.onPlaceBeacon?.(pos),
+    onSalvageHardware: (hwId) => initialOptions?.onSalvageHardware?.(hwId),
+  });
 
   sceneRig.scene.add(worldMesh.root);
   sceneRig.scene.add(botRig.root);
@@ -56,6 +76,8 @@ export async function createGameViewer(
   let currentMode: ViewerMode = initialOptions?.mode ?? "day";
   let currentWorld: WorldState | null = initialOptions?.world ?? null;
   let currentNightResult: NightResult | null = initialOptions?.nightResult ?? null;
+  let unlockedGadgets: GadgetId[] = [...(initialOptions?.unlockedGadgets ?? [])];
+  let dayInputEnabled = true;
   let assetMode: "glb" | "greybox" = (await hasExternalAssetManifest()) && botRig.isUsingExternalAssets() ? "glb" : "greybox";
   let isDisposed = false;
   let ready = false;
@@ -84,19 +106,24 @@ export async function createGameViewer(
 
     if (mode === "day") {
       replayPlayer.pause();
+      dayController.setEnabled(dayInputEnabled);
       sceneRig.setMood("day");
       sceneRig.setCameraMode("camp_overview");
       botRig.setNightMode(false);
       worldMesh.setDayActorVisible(true);
-      worldMesh.setBoyPose(-1.15, 1.35, 0.48);
-      botRig.root.position.set(1.25, 0, 1.15);
-      botRig.root.rotation.y = -0.35;
+      const daySnap = dayController.getSnapshot();
+      worldMesh.setBoyPose(daySnap.boyPos.x, daySnap.boyPos.z, 0.48);
+      if (!daySnap.hasMovedSinceSpawn) {
+        botRig.root.position.set(1.25, 0, 1.15);
+        botRig.root.rotation.y = -0.35;
+      }
       if (currentWorld) {
         worldMesh.resetWorldStates(currentWorld);
       }
       sceneRig.snapCamera();
     } else if (mode === "bot_closeup") {
       replayPlayer.pause();
+      dayController.setEnabled(false);
       sceneRig.setMood("day");
       sceneRig.setCameraMode("bot_closeup");
       botRig.setNightMode(false);
@@ -106,6 +133,7 @@ export async function createGameViewer(
       sceneRig.setCloseupTarget(1.25, 1.15);
       sceneRig.snapCamera();
     } else {
+      dayController.setEnabled(false);
       sceneRig.setMood("night");
       sceneRig.setCameraMode("follow");
       botRig.setNightMode(true);
@@ -124,6 +152,7 @@ export async function createGameViewer(
 
   if (currentWorld) {
     worldMesh.buildWorld(currentWorld);
+    dayController.syncState(currentWorld, unlockedGadgets, { resetActorsToCamp: true });
   }
   await worldMesh.waitForAssetUpgrades();
   if (currentNightResult) {
@@ -161,6 +190,26 @@ export async function createGameViewer(
       const state = replayPlayer.update(dt);
       botMoving = state.isMoving;
       sceneRig.setFollowTarget(state.botX, state.botZ);
+    } else if (currentMode === "day") {
+      const dayFrame = dayController.update(dt, elapsed);
+      botMoving = dayFrame.botMoving;
+      worldMesh.setBoyPose(dayFrame.boyX, dayFrame.boyZ, dayFrame.boyRotY);
+      botRig.root.position.set(dayFrame.botX, 0, dayFrame.botZ);
+      botRig.root.rotation.y = dayFrame.botRotY;
+      worldMesh.updateDayVisuals({
+        visorActive: dayFrame.visorActive,
+        boyPos: { x: dayFrame.boyX, z: dayFrame.boyZ },
+        boyDashing: dayFrame.isDashing,
+        decoyPos: dayFrame.decoyPos,
+        enemies: dayFrame.enemies,
+        elapsed,
+      });
+      if (dayFrame.hasMoved) {
+        if (sceneRig.getCameraMode() !== "follow") {
+          sceneRig.setCameraMode("follow");
+        }
+        sceneRig.setFollowTarget(dayFrame.boyX, dayFrame.boyZ);
+      }
     }
 
     botRig.update(dt, elapsed, botMoving);
@@ -198,11 +247,53 @@ export async function createGameViewer(
       currentWorld = world;
       currentNightResult = nightResult;
       worldMesh.buildWorld(world);
+      dayController.syncState(world, unlockedGadgets, { resetActorsToCamp: false });
       replayPlayer.load(nightResult.frames, world);
       if (currentMode === "night_replay") {
         replayPlayer.play();
       }
       emitStatus();
+    },
+    syncWorld(
+      world: WorldState,
+      nextGadgets: readonly GadgetId[],
+      options?: { resetActorsToCamp?: boolean }
+    ): void {
+      const prevSeed = currentWorld?.seed;
+      currentWorld = world;
+      unlockedGadgets = [...nextGadgets];
+      if (prevSeed !== world.seed) {
+        worldMesh.buildWorld(world);
+      } else {
+        worldMesh.syncWorldEntities(world);
+      }
+      dayController.syncState(world, unlockedGadgets, options);
+      if (options?.resetActorsToCamp && currentMode === "day") {
+        sceneRig.setCameraMode("camp_overview");
+        sceneRig.snapCamera();
+      }
+    },
+    setDayInputEnabled(enabled: boolean): void {
+      dayInputEnabled = enabled;
+      dayController.setEnabled(enabled && currentMode === "day");
+    },
+    setDayNotice(message: string): void {
+      dayController.setNotice(message);
+    },
+    triggerPlaceBeacon(): void {
+      dayController.triggerPlaceBeacon();
+    },
+    triggerSalvageNearby(): boolean {
+      return dayController.triggerSalvageNearby();
+    },
+    triggerDash(): boolean {
+      return dayController.triggerDash();
+    },
+    triggerDecoy(): boolean {
+      return dayController.triggerDecoy();
+    },
+    subscribeDayHud(listener: (snapshot: DayHudSnapshot) => void): () => void {
+      return dayController.subscribe(listener);
     },
     playReplay(): void {
       replayPlayer.play();
@@ -248,6 +339,7 @@ export async function createGameViewer(
       window.cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
       statusListeners.clear();
+      dayController.dispose();
       botRig.dispose();
       worldMesh.dispose();
       sceneRig.dispose();

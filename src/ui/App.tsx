@@ -1,21 +1,44 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  compileBotScript,
+  createLlmClientFromEnv,
+  generateMorningReport,
+  resolveLlmEnvConfig,
+} from "../ai";
 import {
   BotScript,
-  CapabilityManifest,
-  GADGET_CATALOG,
   GadgetId,
+  GamePhase,
   HARDWARE_CATALOG,
   HardwareId,
+  MorningReport,
+  NightResult,
+  Vec2,
 } from "../contracts";
 import {
-  createGameViewer,
-  createMockDemoScenario,
+  CampaignState,
+  advanceDay,
+  applyNightResult,
+  buildCapabilityManifest,
+  craftGadget,
+  createInitialCampaignState,
+  installHardware,
+  placeBeacon,
+  salvageHardwarePickup,
+  simulateNight,
+  validateBotScript,
+} from "../core";
+import {
+  DayHudSnapshot,
   GameViewerController,
   ReplayHudSnapshot,
   ReplaySpeed,
   ViewerMode,
   ViewerStatus,
+  createGameViewer,
+  createMockDemoScenario,
 } from "../render";
+import { DayHud } from "./DayHud";
 import { MorningReportModal } from "./MorningReportModal";
 import { ReplayHud } from "./ReplayHud";
 import { WorkbenchModal } from "./WorkbenchModal";
@@ -29,9 +52,8 @@ const ALL_HARDWARE: HardwareId[] = [
 ];
 
 interface BootParams {
-  mode: ViewerMode;
+  showcaseMode: ViewerMode | null;
   seed: number;
-  initialHardware?: HardwareId[];
 }
 
 function parseBootParams(): BootParams {
@@ -41,102 +63,72 @@ function parseBootParams(): BootParams {
   const seedRaw = Number(params.get("seed"));
   const seed = Number.isFinite(seedRaw) && seedRaw > 0 ? Math.floor(seedRaw) : 42;
 
-  if (autorun === "night_demo") {
-    return { mode: "night_replay", seed };
+  if (autorun === "night_demo" || modeParam === "night") {
+    return { showcaseMode: "night_replay", seed };
   }
-  if (autorun === "bot_closeup") {
-    return {
-      mode: "bot_closeup",
-      seed,
-      initialHardware: ALL_HARDWARE,
-    };
+  if (autorun === "bot_closeup" || modeParam === "closeup") {
+    return { showcaseMode: "bot_closeup", seed };
   }
-  if (modeParam === "night") {
-    return { mode: "night_replay", seed };
-  }
-  if (modeParam === "closeup") {
-    return {
-      mode: "bot_closeup",
-      seed,
-      initialHardware: ALL_HARDWARE,
-    };
-  }
-  return { mode: "day", seed };
-}
-
-function buildCapabilityFromHardware(installed: HardwareId[]): CapabilityManifest {
-  const sensors = new Set<CapabilityManifest["unlockedSensors"][number]>([
-    "self.hpPct",
-    "self.batteryPct",
-    "self.cargoFree",
-    "self.distToCamp",
-    "nearestObjectDist",
-  ]);
-  const actions = new Set<CapabilityManifest["unlockedActions"][number]>([
-    "retreatToCamp",
-    "moveToBeacon",
-    "collectNearest",
-    "wander",
-  ]);
-  let maxRules = 4;
-  let maxConditionsPerRule = 1;
-  let maxHp = 100;
-  let cargoCapacity = 4;
-  let collectTimeFactor = 1;
-  let speechTier: 1 | 2 | 3 = 1;
-
-  for (const id of installed) {
-    const spec = HARDWARE_CATALOG[id];
-    for (const s of spec.unlockedSensors) sensors.add(s);
-    for (const a of spec.unlockedActions) actions.add(a);
-    maxRules += spec.statBonuses.maxRulesBonus ?? 0;
-    maxConditionsPerRule += spec.statBonuses.maxConditionsPerRuleBonus ?? 0;
-    maxHp += spec.statBonuses.maxHpBonus ?? 0;
-    cargoCapacity += spec.statBonuses.cargoSlotsBonus ?? 0;
-    if (spec.statBonuses.collectTimeMultiplier !== undefined) {
-      collectTimeFactor *= spec.statBonuses.collectTimeMultiplier;
-    }
-    if (spec.statBonuses.minSpeechTier !== undefined && spec.statBonuses.minSpeechTier > speechTier) {
-      speechTier = spec.statBonuses.minSpeechTier;
-    }
-  }
-
-  return {
-    installedHardware: [...installed],
-    unlockedSensors: [...sensors],
-    unlockedActions: [...actions],
-    maxRules,
-    maxConditionsPerRule,
-    maxHp,
-    maxBattery: 300,
-    speed: 2.5,
-    cargoCapacity,
-    collectTimeFactor,
-    speechTier,
-  };
+  return { showcaseMode: null, seed };
 }
 
 export function App() {
   const boot = useMemo(() => parseBootParams(), []);
-  const scenario = useMemo(() => createMockDemoScenario(boot.seed), [boot.seed]);
-
-  const canvasHostRef = useRef<HTMLDivElement | null>(null);
-  const viewerRef = useRef<GameViewerController | null>(null);
-
-  const [mode, setMode] = useState<ViewerMode>(boot.mode);
-  const [installedHardware, setInstalledHardware] = useState<HardwareId[]>(
-    boot.initialHardware ?? scenario.installedHardware
+  const showcaseScenario = useMemo(
+    () => (boot.showcaseMode ? createMockDemoScenario(boot.seed) : null),
+    [boot]
   );
-  const [script, setScript] = useState<BotScript>(scenario.botScript);
-  const [inventory, setInventory] = useState(scenario.inventory);
-  const [unlockedGadgets, setUnlockedGadgets] = useState<GadgetId[]>(scenario.unlockedGadgets);
 
+  const llmConfig = useMemo(() => resolveLlmEnvConfig(), []);
+  const llmClient = useMemo(() => createLlmClientFromEnv(), []);
+
+  const [campaign, setCampaign] = useState<CampaignState>(() =>
+    createInitialCampaignState(boot.seed)
+  );
+  const campaignRef = useRef<CampaignState>(campaign);
+  campaignRef.current = campaign;
+
+  const [showcaseHardware, setShowcaseHardware] = useState<HardwareId[]>(() =>
+    boot.showcaseMode === "bot_closeup"
+      ? ALL_HARDWARE
+      : showcaseScenario?.installedHardware ?? []
+  );
+
+  const activeWorld = showcaseScenario ? showcaseScenario.worldState : campaign.world;
+  const activeHardware = showcaseScenario ? showcaseHardware : campaign.installedHardware;
+  const activeScript = showcaseScenario ? showcaseScenario.botScript : campaign.activeScript;
+  const activeGadgets = showcaseScenario
+    ? showcaseScenario.unlockedGadgets
+    : campaign.craftedGadgets;
+  const activeResources = showcaseScenario ? showcaseScenario.inventory : campaign.resources;
+
+  const capabilityManifest = useMemo(
+    () => buildCapabilityManifest(activeHardware),
+    [activeHardware]
+  );
+
+  const [viewerMode, setViewerMode] = useState<ViewerMode>(boot.showcaseMode ?? "day");
   const [viewerStatus, setViewerStatus] = useState<ViewerStatus>({
     webglReady: false,
-    mode: boot.mode,
+    mode: boot.showcaseMode ?? "day",
     assetMode: "greybox",
-    mountedHardware: boot.initialHardware ?? scenario.installedHardware,
+    mountedHardware: activeHardware,
     ready: false,
+  });
+
+  const [dayHud, setDayHud] = useState<DayHudSnapshot>({
+    boyPos: { x: -1.15, z: 1.35 },
+    boyHp: 100,
+    boyMaxHp: 100,
+    isMoving: false,
+    isDashing: false,
+    bootsCooldownRemaining: 0,
+    decoyCooldownRemaining: 0,
+    decoyActiveRemaining: 0,
+    nearbyPickup: null,
+    activeZone: 0,
+    hasMovedSinceSpawn: false,
+    lastNotice: null,
   });
 
   const [replayHud, setReplayHud] = useState<ReplayHudSnapshot>({
@@ -144,9 +136,12 @@ export function App() {
     isFinished: false,
     speed: 2,
     frameIndex: 0,
-    totalFrames: scenario.nightResult.frames.length,
+    totalFrames: showcaseScenario?.nightResult.frames.length ?? 1,
     currentTick: 0,
-    maxTick: scenario.nightResult.frames[scenario.nightResult.frames.length - 1]?.tick ?? 0,
+    maxTick:
+      showcaseScenario?.nightResult.frames[
+        showcaseScenario.nightResult.frames.length - 1
+      ]?.tick ?? 0,
     botHpPct: 100,
     botBatteryPct: 100,
     activeRuleId: null,
@@ -154,16 +149,77 @@ export function App() {
     recentEvents: [],
   });
 
-  const [workbenchOpen, setWorkbenchOpen] = useState(false);
-  const [reportOpen, setReportOpen] = useState(false);
+  const [activeNightResult, setActiveNightResult] = useState<NightResult | null>(
+    showcaseScenario?.nightResult ?? null
+  );
+  const [morningReport, setMorningReport] = useState<MorningReport | null>(
+    showcaseScenario?.morningReport ?? null
+  );
+  const [reportLoading, setReportLoading] = useState(false);
+  const appliedNightDayRef = useRef<number | null>(null);
+
   const [workbenchInstruction, setWorkbenchInstruction] = useState("");
+  const [compileBusy, setCompileBusy] = useState(false);
+  const [compileFeedback, setCompileFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  const capabilityManifest = useMemo(
-    () => buildCapabilityFromHardware(installedHardware),
-    [installedHardware]
+  const canvasHostRef = useRef<HTMLDivElement | null>(null);
+  const viewerRef = useRef<GameViewerController | null>(null);
+
+  const showToast = useCallback((msg: string): void => {
+    setToastMsg(msg);
+    window.setTimeout(() => {
+      setToastMsg((curr) => (curr === msg ? null : curr));
+    }, 2600);
+  }, []);
+
+  const handlePlaceBeaconAt = useCallback(
+    (pos: Vec2): void => {
+      if (showcaseScenario) return;
+      const current = campaignRef.current;
+      const res = placeBeacon(current.world, pos);
+      if (!res.ok) {
+        viewerRef.current?.setDayNotice(res.error);
+        return;
+      }
+      const next: CampaignState = { ...current, world: res.world };
+      campaignRef.current = next;
+      setCampaign(next);
+      viewerRef.current?.syncWorld(next.world, next.craftedGadgets);
+      viewerRef.current?.setDayNotice(`Beacon ${res.beacon.id} platziert!`);
+    },
+    [showcaseScenario]
   );
 
+  const handleSalvageHardware = useCallback(
+    (hardwareId: HardwareId): void => {
+      if (showcaseScenario) return;
+      const current = campaignRef.current;
+      const res = salvageHardwarePickup(current.world, hardwareId);
+      if (!res.salvaged) return;
+      const nextRecovered = current.recoveredHardware.includes(hardwareId)
+        ? current.recoveredHardware
+        : [...current.recoveredHardware, hardwareId];
+      const next: CampaignState = {
+        ...current,
+        world: res.world,
+        recoveredHardware: nextRecovered,
+      };
+      campaignRef.current = next;
+      setCampaign(next);
+      viewerRef.current?.syncWorld(next.world, next.craftedGadgets);
+      viewerRef.current?.setDayNotice(
+        `Hardware geborgen: ${HARDWARE_CATALOG[hardwareId].name}!`
+      );
+      showToast(`Hardware geborgen: ${HARDWARE_CATALOG[hardwareId].name}`);
+    },
+    [showcaseScenario, showToast]
+  );
+
+  // Mount Three.js scene once per seed / showcaseMode
   useEffect(() => {
     const host = canvasHostRef.current;
     if (!host) return;
@@ -171,13 +227,29 @@ export function App() {
     let disposed = false;
     let unsubHud: (() => void) | null = null;
     let unsubStatus: (() => void) | null = null;
+    let unsubDay: (() => void) | null = null;
+
+    const initialWorld = showcaseScenario
+      ? showcaseScenario.worldState
+      : campaignRef.current.world;
+    const initialHardware =
+      boot.showcaseMode === "bot_closeup"
+        ? ALL_HARDWARE
+        : showcaseScenario
+          ? showcaseScenario.installedHardware
+          : campaignRef.current.installedHardware;
 
     void createGameViewer(host, {
-      mode: boot.mode,
-      installedHardware: boot.initialHardware ?? scenario.installedHardware,
-      world: scenario.worldState,
-      nightResult: scenario.nightResult,
-      autoStartReplay: boot.mode === "night_replay",
+      mode: boot.showcaseMode ?? "day",
+      installedHardware: initialHardware,
+      unlockedGadgets: showcaseScenario
+        ? showcaseScenario.unlockedGadgets
+        : campaignRef.current.craftedGadgets,
+      world: initialWorld,
+      nightResult: showcaseScenario?.nightResult,
+      autoStartReplay: boot.showcaseMode === "night_replay",
+      onPlaceBeacon: handlePlaceBeaconAt,
+      onSalvageHardware: handleSalvageHardware,
     }).then((viewer) => {
       if (disposed) {
         viewer.dispose();
@@ -186,65 +258,242 @@ export function App() {
       viewerRef.current = viewer;
       unsubHud = viewer.subscribeHud(setReplayHud);
       unsubStatus = viewer.subscribeStatus(setViewerStatus);
+      unsubDay = viewer.subscribeDayHud(setDayHud);
     });
 
     return () => {
       disposed = true;
       unsubHud?.();
       unsubStatus?.();
+      unsubDay?.();
       viewerRef.current?.dispose();
       viewerRef.current = null;
     };
-  }, [boot, scenario]);
+  }, [boot, showcaseScenario, handlePlaceBeaconAt, handleSalvageHardware]);
 
-  const handleModeSwitch = (nextMode: ViewerMode): void => {
-    setMode(nextMode);
-    if (nextMode === "bot_closeup") {
-      setInstalledHardware(ALL_HARDWARE);
-      void viewerRef.current?.setHardware(ALL_HARDWARE);
+  const setCampaignPhase = useCallback((phase: GamePhase): void => {
+    setCampaign((prev) => ({ ...prev, phase }));
+  }, []);
+
+  const handleOpenEvening = (): void => {
+    setCompileFeedback(null);
+    if (showcaseScenario) {
+      setViewerMode("bot_closeup");
+      viewerRef.current?.setMode("bot_closeup");
+      return;
     }
-    viewerRef.current?.setMode(nextMode);
+    viewerRef.current?.setDayInputEnabled(false);
+    setCampaignPhase("EVENING");
+    setViewerMode("bot_closeup");
+    viewerRef.current?.setMode("bot_closeup");
+  };
+
+  const handleCloseEvening = (): void => {
+    if (showcaseScenario) {
+      setViewerMode("day");
+      viewerRef.current?.setMode("day");
+      return;
+    }
+    setCampaignPhase("DAY");
+    setViewerMode("day");
+    viewerRef.current?.setMode("day");
+    viewerRef.current?.setDayInputEnabled(true);
   };
 
   const handleToggleHardware = (id: HardwareId): void => {
-    const next = installedHardware.includes(id)
-      ? installedHardware.filter((item) => item !== id)
-      : [...installedHardware, id];
-    setInstalledHardware(next);
-    void viewerRef.current?.setHardware(next);
+    if (showcaseScenario) {
+      const next = showcaseHardware.includes(id)
+        ? showcaseHardware.filter((item) => item !== id)
+        : [...showcaseHardware, id];
+      setShowcaseHardware(next);
+      void viewerRef.current?.setHardware(next);
+      return;
+    }
+
+    setCampaign((prev) => {
+      const isInstalled = prev.installedHardware.includes(id);
+      if (!isInstalled && !prev.recoveredHardware.includes(id)) {
+        return prev;
+      }
+      const nextInstalled = isInstalled
+        ? prev.installedHardware.filter((item) => item !== id)
+        : installHardware(prev.installedHardware, id);
+      void viewerRef.current?.setHardware(nextInstalled);
+      return { ...prev, installedHardware: nextInstalled };
+    });
   };
 
-  const handleApplyInstruction = (instruction: string): void => {
+  const handleCompileInstruction = async (instruction: string): Promise<void> => {
     const trimmed = instruction.trim();
     if (!trimmed) return;
-    setScript((prev) => ({
-      ...prev,
-      scriptName: trimmed.slice(0, 32),
-    }));
-    setToastMsg("Strategie-Vorschau übernommen.");
-    window.setTimeout(() => setToastMsg(null), 2200);
+    setCompileBusy(true);
+    setCompileFeedback(null);
+
+    try {
+      const result = await compileBotScript({
+        client: llmClient,
+        instruction: trimmed,
+        manifest: capabilityManifest,
+        currentScript: activeScript,
+        lastTelemetry: campaign.lastNightResult?.telemetry,
+        validate: validateBotScript,
+      });
+
+      if (result.ok) {
+        if (!showcaseScenario) {
+          setCampaign((prev) => ({ ...prev, activeScript: result.script }));
+        }
+        setCompileFeedback({
+          ok: true,
+          message: `Skript „${result.script.scriptName}“ in ${result.attempts} Versuch(en) kompiliert (${result.script.rules.length} Regeln).`,
+        });
+      } else {
+        setCompileFeedback({
+          ok: false,
+          message: `Kompilierung fehlgeschlagen (${result.errors.join("; ")}) – letztes gültiges Skript bleibt aktiv.`,
+        });
+      }
+    } finally {
+      setCompileBusy(false);
+    }
+  };
+
+  const handleUpdateScript = (nextScript: BotScript): void => {
+    if (showcaseScenario) return;
+    const validation = validateBotScript(nextScript, capabilityManifest);
+    if (!validation.ok) {
+      setCompileFeedback({ ok: false, message: validation.errors.join("; ") });
+      return;
+    }
+    setCampaign((prev) => ({ ...prev, activeScript: validation.script }));
+  };
+
+  const handleStartNightReplay = (): void => {
+    if (showcaseScenario) {
+      setViewerMode("night_replay");
+      viewerRef.current?.setMode("night_replay");
+      return;
+    }
+
+    const current = campaignRef.current;
+    const nightSeed = boot.seed + current.day * 31;
+    const nightResult = simulateNight({
+      world: current.world,
+      day: current.day,
+      seed: nightSeed,
+      installedHardware: current.installedHardware,
+      script: current.activeScript,
+      initialHp: current.botHp,
+    });
+
+    appliedNightDayRef.current = null;
+    setMorningReport(null);
+    setActiveNightResult(nightResult);
+    setCampaign((prev) => ({ ...prev, phase: "NIGHT_REPLAY" }));
+    setViewerMode("night_replay");
+    viewerRef.current?.setDayInputEnabled(false);
+    viewerRef.current?.loadScenario(current.world, nightResult);
+    viewerRef.current?.setMode("night_replay");
+  };
+
+  const handleOpenMorningReport = async (): Promise<void> => {
+    if (showcaseScenario) {
+      setMorningReport(showcaseScenario.morningReport);
+      setCampaign((prev) => ({ ...prev, phase: "MORNING" }));
+      return;
+    }
+
+    const nightResult = activeNightResult;
+    if (!nightResult) return;
+
+    setCampaign((prev) => ({ ...prev, phase: "MORNING" }));
+    setViewerMode("day");
+    viewerRef.current?.setMode("day");
+    viewerRef.current?.setDayInputEnabled(false);
+
+    if (appliedNightDayRef.current === nightResult.day && morningReport) {
+      return;
+    }
+
+    setReportLoading(true);
+    try {
+      const current = campaignRef.current;
+      const report = await generateMorningReport({
+        client: llmClient,
+        telemetry: nightResult.telemetry,
+        mind: current.botMind,
+      });
+      setMorningReport(report);
+
+      if (appliedNightDayRef.current !== nightResult.day) {
+        appliedNightDayRef.current = nightResult.day;
+        setCampaign((prev) => {
+          const updated = applyNightResult(prev, nightResult, report.memoryEntry);
+          viewerRef.current?.syncWorld(updated.world, updated.craftedGadgets);
+          return updated;
+        });
+      }
+    } finally {
+      setReportLoading(false);
+    }
   };
 
   const handleCraftGadget = (gadgetId: GadgetId): void => {
-    const spec = GADGET_CATALOG[gadgetId];
-    if (unlockedGadgets.includes(gadgetId)) return;
-    if (
-      inventory.scrap < spec.cost.scrap ||
-      inventory.core_shard < spec.cost.core_shard ||
-      inventory.rare_core < spec.cost.rare_core
-    ) {
-      return;
-    }
-    setInventory((prev) => ({
-      scrap: prev.scrap - spec.cost.scrap,
-      core_shard: prev.core_shard - spec.cost.core_shard,
-      rare_core: prev.rare_core - spec.cost.rare_core,
-    }));
-    setUnlockedGadgets((prev) => [...prev, gadgetId]);
+    if (showcaseScenario) return;
+    setCampaign((prev) => {
+      const crafted = craftGadget(prev.resources, prev.craftedGadgets, gadgetId);
+      if (!crafted.ok) {
+        showToast(crafted.error);
+        return prev;
+      }
+      const next: CampaignState = {
+        ...prev,
+        resources: crafted.inventory,
+        craftedGadgets: crafted.crafted,
+      };
+      viewerRef.current?.syncWorld(next.world, next.craftedGadgets);
+      showToast(`Gadget gebaut!`);
+      return next;
+    });
   };
 
-  const modeLabel =
-    mode === "day" ? "Tag (Camp)" : mode === "night_replay" ? "Nacht-Replay" : "Bot-Inspektor";
+  const handleStartNextDay = (): void => {
+    setMorningReport(null);
+    setActiveNightResult(null);
+    setCompileFeedback(null);
+    setCampaign((prev) => {
+      const nextDay = advanceDay(prev.day);
+      const next: CampaignState = {
+        ...prev,
+        day: nextDay,
+        phase: "DAY",
+      };
+      viewerRef.current?.syncWorld(next.world, next.craftedGadgets, {
+        resetActorsToCamp: true,
+      });
+      viewerRef.current?.setMode("day");
+      viewerRef.current?.setDayInputEnabled(true);
+      return next;
+    });
+    setViewerMode("day");
+  };
+
+  const phaseLabel =
+    showcaseScenario
+      ? viewerMode === "day"
+        ? "Tag (Camp)"
+        : viewerMode === "night_replay"
+          ? "Nacht-Replay"
+          : "Bot-Inspektor"
+      : campaign.phase === "DAY"
+        ? `Tag ${campaign.day} · Erkundung`
+        : campaign.phase === "EVENING"
+          ? `Abend ${campaign.day} · Werkbank`
+          : campaign.phase === "NIGHT_REPLAY"
+            ? `Nacht ${campaign.day} · Replay`
+            : `Morgen ${campaign.day} · Debriefing`;
+
+  const llmModeLabel = llmConfig.mode === "live" ? `Live-LLM (${llmConfig.model})` : "Mock-KI";
 
   return (
     <div
@@ -254,6 +503,8 @@ export function App() {
       data-asset-mode={viewerStatus.assetMode}
       data-mounted-hardware-count={String(viewerStatus.mountedHardware.length)}
       data-replay-tick={String(replayHud.currentTick)}
+      data-game-phase={showcaseScenario ? viewerMode.toUpperCase() : campaign.phase}
+      data-game-day={String(campaign.day)}
     >
       <div className="canvas-stage" ref={canvasHostRef} />
 
@@ -261,49 +512,85 @@ export function App() {
         <header className="hud-topbar">
           <div className="brand-group">
             <span className="brand-title">Boy &amp; Bot</span>
-            <span className={`badge ${mode === "night_replay" ? "cyan" : "warm"}`}>
-              {modeLabel}
+            <span
+              className={`badge ${viewerMode === "night_replay" ? "cyan" : "warm"}`}
+              data-testid="phase-badge"
+            >
+              {phaseLabel}
             </span>
             <span className="badge">Seed {boot.seed}</span>
             <span className="badge">
               Assets: {viewerStatus.assetMode === "glb" ? "GLB" : "Greybox"}
             </span>
+            <span className="badge">{llmModeLabel}</span>
           </div>
 
-          <div className="resource-strip">
-            <span className="resource-pill">Schrott: {inventory.scrap}</span>
-            <span className="resource-pill">Kerne: {inventory.core_shard}</span>
-            <span className="resource-pill">Selten: {inventory.rare_core}</span>
+          <div className="resource-strip" data-testid="resource-strip">
+            <span className="resource-pill">Schrott: {activeResources.scrap}</span>
+            <span className="resource-pill">Kerne: {activeResources.core_shard}</span>
+            <span className="resource-pill">Selten: {activeResources.rare_core}</span>
           </div>
 
           <div className="toolbar-actions">
-            <button
-              type="button"
-              className={`btn ${mode === "day" ? "active" : ""}`}
-              onClick={() => handleModeSwitch("day")}
-            >
-              Tag
-            </button>
-            <button
-              type="button"
-              className={`btn ${mode === "night_replay" ? "active" : ""}`}
-              onClick={() => handleModeSwitch("night_replay")}
-            >
-              Nacht-Replay
-            </button>
-            <button
-              type="button"
-              className={`btn ${mode === "bot_closeup" ? "active" : ""}`}
-              onClick={() => handleModeSwitch("bot_closeup")}
-            >
-              Bot-Inspektor
-            </button>
-            <button type="button" className="btn warm" onClick={() => setWorkbenchOpen(true)}>
-              Werkbank
-            </button>
-            <button type="button" className="btn" onClick={() => setReportOpen(true)}>
-              Morgenbericht
-            </button>
+            {showcaseScenario ? (
+              <>
+                <button
+                  type="button"
+                  className={`btn ${viewerMode === "day" ? "active" : ""}`}
+                  onClick={() => {
+                    setViewerMode("day");
+                    viewerRef.current?.setMode("day");
+                  }}
+                >
+                  Tag
+                </button>
+                <button
+                  type="button"
+                  className={`btn ${viewerMode === "night_replay" ? "active" : ""}`}
+                  onClick={() => {
+                    setViewerMode("night_replay");
+                    viewerRef.current?.setMode("night_replay");
+                  }}
+                >
+                  Nacht-Replay
+                </button>
+                <button
+                  type="button"
+                  className={`btn ${viewerMode === "bot_closeup" ? "active" : ""}`}
+                  onClick={() => {
+                    setShowcaseHardware(ALL_HARDWARE);
+                    void viewerRef.current?.setHardware(ALL_HARDWARE);
+                    setViewerMode("bot_closeup");
+                    viewerRef.current?.setMode("bot_closeup");
+                  }}
+                >
+                  Bot-Inspektor
+                </button>
+              </>
+            ) : (
+              <>
+                {campaign.phase === "DAY" && (
+                  <button
+                    type="button"
+                    className="btn warm"
+                    onClick={handleOpenEvening}
+                    data-testid="topbar-workbench-btn"
+                  >
+                    Werkbank / Abend
+                  </button>
+                )}
+                {campaign.phase === "NIGHT_REPLAY" && (
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => void handleOpenMorningReport()}
+                    data-testid="topbar-morning-btn"
+                  >
+                    Morgenbericht
+                  </button>
+                )}
+              </>
+            )}
           </div>
         </header>
 
@@ -314,23 +601,43 @@ export function App() {
         )}
 
         <footer className="hud-bottom">
-          {mode === "night_replay" && (
+          {viewerMode === "night_replay" && (
             <ReplayHud
               snapshot={replayHud}
-              script={script}
+              script={activeScript}
               onTogglePlayPause={() => viewerRef.current?.toggleReplay()}
               onSetSpeed={(spd: ReplaySpeed) => viewerRef.current?.setReplaySpeed(spd)}
               onSkip={() => viewerRef.current?.skipReplay()}
               onRestart={() => viewerRef.current?.restartReplay()}
               onSeekFrame={(frameIdx: number) => viewerRef.current?.seekReplay(frameIdx)}
+              onOpenMorningReport={
+                showcaseScenario ? undefined : () => void handleOpenMorningReport()
+              }
             />
           )}
 
-          {mode === "day" && (
+          {viewerMode === "day" && !showcaseScenario && campaign.phase === "DAY" && (
+            <DayHud
+              day={campaign.day}
+              snapshot={dayHud}
+              beacons={activeWorld.beacons}
+              recoveredHardware={campaign.recoveredHardware}
+              unlockedGadgets={activeGadgets}
+              onPlaceBeacon={() => viewerRef.current?.triggerPlaceBeacon()}
+              onSalvageNearby={() => viewerRef.current?.triggerSalvageNearby()}
+              onTriggerDash={() => viewerRef.current?.triggerDash()}
+              onTriggerDecoy={() => viewerRef.current?.triggerDecoy()}
+              onZoomIn={() => viewerRef.current?.zoomBy(-2.5)}
+              onZoomOut={() => viewerRef.current?.zoomBy(2.5)}
+              onResetCamera={() => viewerRef.current?.resetCamera()}
+              onStartEvening={handleOpenEvening}
+            />
+          )}
+
+          {viewerMode === "day" && showcaseScenario && (
             <div className="footer-pill">
               <span>
-                Camp-Ansicht: Junge &amp; Bot am sicheren Lagerfeuer · Zone 1–3 im Überblick (Mausrad:
-                Zoom, Ziehen: Drehen)
+                Camp-Ansicht: Junge &amp; Bot am sicheren Lagerfeuer · Zone 1–3 im Überblick
               </span>
               <div className="toolbar-actions">
                 <button
@@ -358,14 +665,12 @@ export function App() {
             </div>
           )}
 
-          {mode === "bot_closeup" && (
+          {viewerMode === "bot_closeup" && (
             <div className="footer-pill">
               <div className="socket-chips">
-                <span className="badge cyan">
-                  SOCKET_HEAD: Wärmesensor + Material-Scanner
-                </span>
-                <span className="badge warm">SOCKET_BACK: Taktik-Co-Prozessor</span>
-                <span className="badge shield">SOCKET_LEFT_ARM: Schild-Emitter</span>
+                <span className="badge cyan">SOCKET_HEAD: Sensoren</span>
+                <span className="badge warm">SOCKET_BACK: Co-Prozessor</span>
+                <span className="badge shield">SOCKET_LEFT_ARM: Schild</span>
                 <span className="badge">SOCKET_RIGHT_ARM: Schwerlast-Arm</span>
               </div>
               <span className="badge cyan">
@@ -377,36 +682,48 @@ export function App() {
       </div>
 
       <WorkbenchModal
-        open={workbenchOpen}
-        installedHardware={installedHardware}
-        discoveredHardware={scenario.discoveredHardware}
+        open={!showcaseScenario && campaign.phase === "EVENING"}
+        day={campaign.day}
+        installedHardware={activeHardware}
+        discoveredHardware={campaign.recoveredHardware}
         capabilityManifest={capabilityManifest}
-        script={script}
+        script={activeScript}
+        lastTelemetry={campaign.lastNightResult?.telemetry}
+        llmModeLabel={llmModeLabel}
         initialInstruction={workbenchInstruction}
+        compileBusy={compileBusy}
+        compileFeedback={compileFeedback}
         onToggleHardware={handleToggleHardware}
-        onApplyInstruction={handleApplyInstruction}
-        onClose={() => setWorkbenchOpen(false)}
-        onStartNightReplay={() => {
-          setWorkbenchOpen(false);
-          handleModeSwitch("night_replay");
-        }}
+        onCompileInstruction={handleCompileInstruction}
+        onUpdateScript={handleUpdateScript}
+        onClose={handleCloseEvening}
+        onStartNightReplay={handleStartNightReplay}
       />
 
-      <MorningReportModal
-        open={reportOpen}
-        telemetry={scenario.nightResult.telemetry}
-        report={scenario.morningReport}
-        mindState={scenario.botMindState}
-        inventory={inventory}
-        unlockedGadgets={unlockedGadgets}
-        onAdoptPatch={(suggestedInstruction) => {
-          setWorkbenchInstruction(suggestedInstruction);
-          setReportOpen(false);
-          setWorkbenchOpen(true);
-        }}
-        onCraftGadget={handleCraftGadget}
-        onClose={() => setReportOpen(false)}
-      />
+      {activeNightResult && (
+        <MorningReportModal
+          open={campaign.phase === "MORNING"}
+          telemetry={activeNightResult.telemetry}
+          report={morningReport}
+          reportLoading={reportLoading}
+          mindState={campaign.botMind}
+          inventory={activeResources}
+          unlockedGadgets={activeGadgets}
+          onAdoptPatch={(suggestedInstruction) => {
+            setWorkbenchInstruction(suggestedInstruction);
+            showToast("Patch-Anweisung für nächste Werkbank übernommen.");
+          }}
+          onCraftGadget={handleCraftGadget}
+          onStartNextDay={showcaseScenario ? undefined : handleStartNextDay}
+          onClose={() => {
+            if (showcaseScenario) {
+              setCampaign((prev) => ({ ...prev, phase: "DAY" }));
+            } else {
+              handleStartNextDay();
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

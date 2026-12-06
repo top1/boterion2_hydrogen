@@ -3,19 +3,27 @@ import {
   BASE_BOT_STATS,
   BotScript,
   CapabilityManifest,
+  DEFAULT_STARTER_SCRIPT,
   HARDWARE_CATALOG,
   HardwareId,
+  NightTelemetry,
 } from "../contracts";
 
 interface WorkbenchModalProps {
   open: boolean;
+  day: number;
   installedHardware: HardwareId[];
   discoveredHardware: HardwareId[];
   capabilityManifest: CapabilityManifest;
   script: BotScript;
+  lastTelemetry?: NightTelemetry | null;
+  llmModeLabel?: string;
   initialInstruction?: string;
+  compileBusy?: boolean;
+  compileFeedback?: { ok: boolean; message: string } | null;
   onToggleHardware: (hardwareId: HardwareId) => void;
-  onApplyInstruction: (instruction: string) => void;
+  onCompileInstruction: (instruction: string) => Promise<void> | void;
+  onUpdateScript: (nextScript: BotScript) => void;
   onClose: () => void;
   onStartNightReplay: () => void;
 }
@@ -30,18 +38,25 @@ const ALL_HARDWARE_IDS: HardwareId[] = [
 
 export function WorkbenchModal({
   open,
+  day,
   installedHardware,
   discoveredHardware,
   capabilityManifest,
   script,
+  lastTelemetry,
+  llmModeLabel = "Mock-KI",
   initialInstruction = "",
+  compileBusy = false,
+  compileFeedback = null,
   onToggleHardware,
-  onApplyInstruction,
+  onCompileInstruction,
+  onUpdateScript,
   onClose,
   onStartNightReplay,
 }: WorkbenchModalProps) {
   const [instruction, setInstruction] = useState(
-    initialInstruction || "Sammle Energiekerne bei Beacon B1, aktiviere Schild bei Gefahr."
+    initialInstruction ||
+      "Steuere Beacon B1 an, sammle nahe Objekte und ziehe unter 30% HP ins Camp zurück."
   );
 
   useEffect(() => {
@@ -54,19 +69,56 @@ export function WorkbenchModal({
     return null;
   }
 
+  const handleAdjustPriority = (ruleId: string, delta: number): void => {
+    const nextRules = script.rules
+      .map((rule) =>
+        rule.id === ruleId
+          ? { ...rule, priority: Math.max(0, Math.min(1000, rule.priority + delta)) }
+          : rule
+      )
+      .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
+    onUpdateScript({ ...script, rules: nextRules });
+  };
+
+  const handleRemoveRule = (ruleId: string): void => {
+    const nextRules = script.rules.filter((rule) => rule.id !== ruleId);
+    onUpdateScript({ ...script, rules: nextRules });
+  };
+
+  const handleResetStarter = (): void => {
+    onUpdateScript({
+      scriptName: DEFAULT_STARTER_SCRIPT.scriptName,
+      rules: DEFAULT_STARTER_SCRIPT.rules.map((r) => ({
+        ...r,
+        when: { all: r.when.all.map((c) => ({ ...c })) },
+        do: { action: r.do.action, params: { ...r.do.params } },
+      })),
+    });
+  };
+
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Abend-Werkbank">
-      <div className="modal-card">
+    <div
+      className="modal-backdrop workbench-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Abend-Werkbank"
+    >
+      <div className="modal-card workbench-card">
         <div className="modal-header">
           <div>
-            <h2 className="modal-title">Werkbank &amp; Bot-Konfiguration</h2>
+            <h2 className="modal-title">Abend-Werkbank · Tag {day}</h2>
             <div style={{ fontSize: "12px", color: "var(--text-muted)", marginTop: "3px" }}>
-              Montierte Module ändern sofort das 3D-Chassis und schalten Sensoren/Aktionen frei.
+              Montiere geborgene Teile direkt am 3D-Bot und schmiede das Nacht-Skript ({llmModeLabel}).
             </div>
           </div>
           <div className="toolbar-actions">
-            <button type="button" className="btn warm" onClick={onStartNightReplay}>
-              Nacht-Replay starten
+            <button
+              type="button"
+              className="btn warm"
+              onClick={onStartNightReplay}
+              data-testid="start-night-btn"
+            >
+              Nacht-Tour starten
             </button>
             <button type="button" className="btn" onClick={onClose}>
               Schließen
@@ -95,14 +147,25 @@ export function WorkbenchModal({
                   <button
                     type="button"
                     className={`btn ${isInstalled ? "primary" : ""}`}
-                    disabled={!isDiscovered}
+                    disabled={!isDiscovered && !isInstalled}
                     onClick={() => onToggleHardware(id)}
+                    data-testid={`hw-toggle-${id}`}
                   >
                     {isInstalled ? "Montiert" : isDiscovered ? "Einbauen" : "Gesperrt"}
                   </button>
                 </div>
               );
             })}
+            {lastTelemetry && (
+              <div className="rule-card" style={{ marginTop: "4px" }}>
+                <strong>Letzte Nacht (Tag {lastTelemetry.day}): {lastTelemetry.outcome}</strong>
+                <span style={{ color: "var(--text-muted)" }}>
+                  End-HP: {lastTelemetry.endHpPct}% · Beute: {lastTelemetry.lootCollected.scrap}{" "}
+                  Schrott, {lastTelemetry.lootCollected.core_shard} Kerne,{" "}
+                  {lastTelemetry.lootCollected.rare_core} Selten
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="card-panel">
@@ -111,7 +174,8 @@ export function WorkbenchModal({
               <span className="badge cyan">HP: {capabilityManifest.maxHp}</span>
               <span className="badge cyan">Cargo: {capabilityManifest.cargoCapacity}</span>
               <span className="badge warm">
-                Max Regeln: {capabilityManifest.maxRules} (max {capabilityManifest.maxConditionsPerRule} Bed.)
+                Max Regeln: {capabilityManifest.maxRules} (max{" "}
+                {capabilityManifest.maxConditionsPerRule} Bed.)
               </span>
               <span className="badge shield">
                 Sprachstufe: {Math.max(BASE_BOT_STATS.speechTier, capabilityManifest.speechTier)}
@@ -127,18 +191,49 @@ export function WorkbenchModal({
 
             <div style={{ display: "flex", flexDirection: "column", gap: "6px", marginTop: "4px" }}>
               {script.rules.map((rule) => (
-                <div key={rule.id} className="rule-card">
+                <div key={rule.id} className="rule-card" data-testid={`rule-card-${rule.id}`}>
                   <div style={{ display: "flex", justifyContent: "space-between", gap: "6px" }}>
                     <strong>
                       [{rule.id}] Prio {rule.priority} → {rule.do.action}
                     </strong>
-                    <span style={{ color: "var(--accent-cyan)" }}>
-                      {rule.when.all.map((c) => `${c.sensor} ${c.op} ${c.value}`).join(" AND ")}
-                    </span>
+                    <div className="toolbar-actions">
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        aria-label={`Priorität erhöhen für ${rule.id}`}
+                        onClick={() => handleAdjustPriority(rule.id, 10)}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        aria-label={`Priorität senken für ${rule.id}`}
+                        onClick={() => handleAdjustPriority(rule.id, -10)}
+                      >
+                        ↓
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        aria-label={`Regel ${rule.id} löschen`}
+                        onClick={() => handleRemoveRule(rule.id)}
+                      >
+                        ✕
+                      </button>
+                    </div>
                   </div>
+                  <span style={{ color: "var(--accent-cyan)" }}>
+                    {rule.when.all.map((c) => `${c.sensor} ${c.op} ${c.value}`).join(" AND ")}
+                  </span>
                   <span style={{ color: "var(--text-muted)" }}>{rule.reason}</span>
                 </div>
               ))}
+              {script.rules.length === 0 && (
+                <div className="rule-card">
+                  <span>Keine Regeln aktiv – Bot nutzt Fallback `wander`.</span>
+                </div>
+              )}
             </div>
 
             <label style={{ fontSize: "12px", fontWeight: 600, marginTop: "6px" }}>
@@ -147,16 +242,32 @@ export function WorkbenchModal({
                 className="prompt-input"
                 value={instruction}
                 onChange={(e) => setInstruction(e.target.value)}
+                data-testid="workbench-instruction-input"
                 style={{ marginTop: "5px" }}
               />
             </label>
-            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+
+            {compileFeedback && (
+              <div
+                className={`badge ${compileFeedback.ok ? "shield" : "danger"}`}
+                data-testid="compile-feedback"
+              >
+                {compileFeedback.message}
+              </div>
+            )}
+
+            <div style={{ display: "flex", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
+              <button type="button" className="btn" onClick={handleResetStarter}>
+                Starter-Skript
+              </button>
               <button
                 type="button"
                 className="btn primary"
-                onClick={() => onApplyInstruction(instruction)}
+                disabled={compileBusy || instruction.trim().length === 0}
+                onClick={() => void onCompileInstruction(instruction)}
+                data-testid="compile-script-btn"
               >
-                Regel-Vorschau übernehmen
+                {compileBusy ? "Kompiliere..." : "Mit KI kompilieren"}
               </button>
             </div>
           </div>

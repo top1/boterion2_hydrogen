@@ -10,12 +10,14 @@ import {
 interface MorningReportModalProps {
   open: boolean;
   telemetry: NightTelemetry;
-  report: MorningReport;
+  report: MorningReport | null;
+  reportLoading?: boolean;
   mindState: BotMindState;
   inventory: ResourceInventory;
   unlockedGadgets: GadgetId[];
   onAdoptPatch: (suggestedInstruction: string) => void;
   onCraftGadget: (gadgetId: GadgetId) => void;
+  onStartNextDay?: () => void;
   onClose: () => void;
 }
 
@@ -33,11 +35,13 @@ export function MorningReportModal({
   open,
   telemetry,
   report,
+  reportLoading = false,
   mindState,
   inventory,
   unlockedGadgets,
   onAdoptPatch,
   onCraftGadget,
+  onStartNextDay,
   onClose,
 }: MorningReportModalProps) {
   if (!open) {
@@ -56,20 +60,48 @@ export function MorningReportModal({
               <span className="badge warm">
                 HP {telemetry.endHpPct}% · Batterie {telemetry.endBatteryPct}%
               </span>
-              <span className="badge">Sprachstufe {mindState.speechTier}</span>
+              <span className="badge" data-testid="speech-tier-badge">
+                Sprachstufe {mindState.speechTier}
+              </span>
             </div>
           </div>
-          <button type="button" className="btn" onClick={onClose}>
-            Schließen
-          </button>
+          <div className="toolbar-actions">
+            {onStartNextDay && (
+              <button
+                type="button"
+                className="btn primary"
+                onClick={onStartNextDay}
+                data-testid="next-day-btn"
+              >
+                Nächsten Tag starten (Tag {telemetry.day + 1})
+              </button>
+            )}
+            <button type="button" className="btn" onClick={onClose}>
+              Schließen
+            </button>
+          </div>
         </div>
 
-        <div className="report-quote">{report.reportText}</div>
+        <div className="report-quote" data-testid="morning-report-text">
+          {reportLoading || !report
+            ? "Bot wertet Nacht-Telemetrie aus..."
+            : report.reportText}
+        </div>
+
+        {telemetry.keyMoments.length > 0 && (
+          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+            {telemetry.keyMoments.map((m, idx) => (
+              <span key={`${m.tick}-${idx}`} className="badge">
+                [T{m.tick} Z{m.zone}] {m.detail}
+              </span>
+            ))}
+          </div>
+        )}
 
         <div className="modal-grid-2">
           <div className="card-panel">
             <h3>KI-Patch-Vorschläge</h3>
-            {report.patchSuggestions.map((patch, idx) => (
+            {report?.patchSuggestions.map((patch, idx) => (
               <div key={`${patch.title}-${idx}`} className="rule-card">
                 <strong>{patch.title}</strong>
                 <span style={{ color: "var(--text-muted)" }}>{patch.reason}</span>
@@ -81,6 +113,7 @@ export function MorningReportModal({
                     type="button"
                     className="btn primary"
                     onClick={() => onAdoptPatch(patch.suggestedInstruction)}
+                    data-testid={`adopt-patch-${idx}`}
                   >
                     In Werkbank übernehmen
                   </button>
@@ -127,6 +160,7 @@ export function MorningReportModal({
                     className={`btn ${unlocked ? "primary" : "warm"}`}
                     disabled={unlocked || !affordable}
                     onClick={() => onCraftGadget(id)}
+                    data-testid={`craft-${id}`}
                   >
                     {unlocked ? "Ausgerüstet" : "Bauen"}
                   </button>

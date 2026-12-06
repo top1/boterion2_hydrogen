@@ -435,8 +435,35 @@ body,
   line-height: 1.5;
 }
 
+.day-hud-grid {
+  display: grid;
+  grid-template-columns: 260px 1fr auto;
+  gap: 14px;
+  align-items: center;
+}
+
+.btn-xs {
+  padding: 2px 7px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+
+.workbench-backdrop {
+  justify-content: flex-end;
+  padding: 18px 20px;
+}
+
+.workbench-card {
+  width: min(680px, 66vw);
+  max-height: 88vh;
+}
+
 @media (max-width: 820px) {
-  .replay-grid {
+  .replay-grid,
+  .day-hud-grid {
     grid-template-columns: 1fr;
+  }
+  .workbench-card {
+    width: 100%;
   }
 }
