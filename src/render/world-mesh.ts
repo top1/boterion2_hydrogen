@@ -527,6 +527,24 @@ interface TransientFx {
   maxScale: number;
 }
 
+interface BurstParticle {
+  mesh: THREE.Mesh;
+  vx: number;
+  vy: number;
+  vz: number;
+  age: number;
+  duration: number;
+  gravity: number;
+}
+
+interface EmberSpark {
+  mesh: THREE.Mesh;
+  phase: number;
+  speed: number;
+  radius: number;
+  angle: number;
+}
+
 export class WorldMesh {
   public readonly root: THREE.Group;
   private readonly dynamicLayer: THREE.Group;
@@ -535,8 +553,15 @@ export class WorldMesh {
   private readonly decoyMesh: THREE.Group;
   private readonly dashRing: THREE.Mesh;
   private readonly boyGroup: THREE.Group;
+  private readonly boyVisual: THREE.Group;
+  private readonly boyFacingIndicator: THREE.Group;
+  private readonly boyCompassPivot: THREE.Group;
+  private readonly fireFlamesGroup: THREE.Group;
   private readonly flameA: THREE.Mesh;
   private readonly flameB: THREE.Mesh;
+  private readonly flameInner: THREE.Mesh;
+  private readonly fireGroundGlow: THREE.Mesh;
+  private readonly emberSparks: EmberSpark[] = [];
   private campfireGroup: THREE.Group;
 
   private readonly lootMap = new Map<string, { root: THREE.Group; spinner: THREE.Object3D }>();
@@ -559,6 +584,9 @@ export class WorldMesh {
     }
   >();
   private readonly transientFx: TransientFx[] = [];
+  private readonly burstParticles: BurstParticle[] = [];
+  private boyWalkPhase = 0;
+  private boyJumpOffset = 0;
   private buildEpoch = 0;
   private campUpgradePromise: Promise<void> = Promise.resolve();
   private dynamicUpgradePromise: Promise<void> = Promise.resolve();
@@ -623,13 +651,120 @@ export class WorldMesh {
     this.root.add(createShelterMesh());
     const fire = createCampfireGreybox();
     this.campfireGroup = fire.group;
-    this.flameA = fire.flameA;
-    this.flameB = fire.flameB;
     this.root.add(this.campfireGroup);
 
-    this.boyGroup = createBoyGreybox();
+    // Persistent animated multi-layered flames & embers (stays active even after camp_fire.glb loads!)
+    this.fireFlamesGroup = new THREE.Group();
+    this.fireFlamesGroup.name = "campfire_animated_flames";
+    this.flameA = new THREE.Mesh(
+      new THREE.ConeGeometry(0.26, 0.72, 5),
+      makeFlatMat(PALETTE.campWarm, { emissive: PALETTE.campWarm, emissiveIntensity: 2.3 })
+    );
+    this.flameA.position.set(0, 0.44, 0);
+    this.fireFlamesGroup.add(this.flameA);
+
+    this.flameB = new THREE.Mesh(
+      new THREE.ConeGeometry(0.19, 0.54, 5),
+      makeFlatMat(PALETTE.campEmber, { emissive: PALETTE.campEmber, emissiveIntensity: 2.0 })
+    );
+    this.flameB.position.set(0.08, 0.38, -0.05);
+    this.flameB.rotation.set(0.12, 0.6, -0.14);
+    this.fireFlamesGroup.add(this.flameB);
+
+    this.flameInner = new THREE.Mesh(
+      new THREE.ConeGeometry(0.11, 0.38, 5),
+      makeFlatMat(0xfff1a8, { emissive: 0xffe066, emissiveIntensity: 2.8 })
+    );
+    this.flameInner.position.set(-0.04, 0.34, 0.04);
+    this.fireFlamesGroup.add(this.flameInner);
+
+    this.fireGroundGlow = new THREE.Mesh(
+      new THREE.CircleGeometry(1.15, 20),
+      new THREE.MeshBasicMaterial({
+        color: PALETTE.campWarm,
+        transparent: true,
+        opacity: 0.24,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    this.fireGroundGlow.rotation.x = -Math.PI / 2;
+    this.fireGroundGlow.position.set(0, 0.08, 0);
+    this.fireFlamesGroup.add(this.fireGroundGlow);
+
+    const sparkGeom = new THREE.OctahedronGeometry(0.04, 0);
+    for (let i = 0; i < 16; i++) {
+      const sparkMat = new THREE.MeshBasicMaterial({
+        color: i % 2 === 0 ? PALETTE.campWarm : 0xffe066,
+        transparent: true,
+        opacity: 0.9,
+      });
+      const sparkMesh = new THREE.Mesh(sparkGeom, sparkMat);
+      this.fireFlamesGroup.add(sparkMesh);
+      this.emberSparks.push({
+        mesh: sparkMesh,
+        phase: (i / 16) * 1.0,
+        speed: 0.55 + (i % 4) * 0.14,
+        radius: 0.1 + (i % 3) * 0.08,
+        angle: i * 1.37,
+      });
+    }
+    this.root.add(this.fireFlamesGroup);
+
+    // Boy actor with visual bob pivot + clear directional facing indicator + objective compass
+    this.boyGroup = new THREE.Group();
+    this.boyGroup.name = "boy_root";
     this.boyGroup.position.set(-1.15, 0, 1.35);
     this.boyGroup.rotation.y = 0.45;
+
+    this.boyVisual = createBoyGreybox();
+    this.boyGroup.add(this.boyVisual);
+
+    this.boyFacingIndicator = new THREE.Group();
+    this.boyFacingIndicator.position.set(0, 0.09, 0);
+    const baseRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.38, 0.48, 20),
+      new THREE.MeshBasicMaterial({
+        color: PALETTE.campWarm,
+        transparent: true,
+        opacity: 0.72,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    baseRing.rotation.x = -Math.PI / 2;
+    this.boyFacingIndicator.add(baseRing);
+
+    const noseCone = new THREE.Mesh(
+      new THREE.ConeGeometry(0.14, 0.34, 3),
+      new THREE.MeshBasicMaterial({
+        color: PALETTE.campWarm,
+        transparent: true,
+        opacity: 0.92,
+      })
+    );
+    noseCone.rotation.x = Math.PI / 2;
+    noseCone.position.set(0, 0.03, 0.62);
+    this.boyFacingIndicator.add(noseCone);
+    this.boyGroup.add(this.boyFacingIndicator);
+
+    this.boyCompassPivot = new THREE.Group();
+    this.boyCompassPivot.position.set(0, 0.11, 0);
+    this.boyCompassPivot.visible = false;
+    const compassArrow = new THREE.Mesh(
+      new THREE.ConeGeometry(0.12, 0.32, 4),
+      new THREE.MeshBasicMaterial({
+        color: PALETTE.techCyan,
+        transparent: true,
+        opacity: 0.9,
+      })
+    );
+    compassArrow.rotation.x = Math.PI / 2;
+    compassArrow.position.set(0, 0.04, 1.08);
+    this.boyCompassPivot.add(compassArrow);
+    this.root.add(this.boyCompassPivot);
+
     this.root.add(this.boyGroup);
 
     this.campUpgradePromise = this.tryUpgradeCampAssets();
@@ -648,14 +783,8 @@ export class WorldMesh {
       loadGltfAsset("camp_fire"),
     ]);
     if (boyGlb) {
-      const pos = this.boyGroup.position.clone();
-      const rot = this.boyGroup.rotation.clone();
-      const visible = this.boyGroup.visible;
-      this.boyGroup.clear();
-      this.boyGroup.add(boyGlb);
-      this.boyGroup.position.copy(pos);
-      this.boyGroup.rotation.copy(rot);
-      this.boyGroup.visible = visible;
+      this.boyVisual.clear();
+      this.boyVisual.add(boyGlb);
     }
     if (fireGlb) {
       this.root.remove(this.campfireGroup);
@@ -667,11 +796,99 @@ export class WorldMesh {
 
   public setDayActorVisible(visible: boolean): void {
     this.boyGroup.visible = visible;
+    if (!visible) {
+      this.boyCompassPivot.visible = false;
+    }
   }
 
   public setBoyPose(x: number, z: number, rotY: number): void {
     this.boyGroup.position.set(x, 0, z);
     this.boyGroup.rotation.y = rotY;
+    this.boyCompassPivot.position.set(x, 0.11, z);
+  }
+
+  public triggerBoyHop(): void {
+    this.boyJumpOffset = 0.34;
+  }
+
+  public spawnParticleBurst(
+    x: number,
+    z: number,
+    color: number,
+    count = 12,
+    speed = 3.2,
+    upwardSpeed = 3.6,
+    size = 0.08
+  ): void {
+    const geom = new THREE.OctahedronGeometry(size, 0);
+    for (let i = 0; i < count; i++) {
+      const angle = (i / count) * Math.PI * 2 + (i % 3) * 0.25;
+      const spd = speed * (0.55 + ((i * 37) % 10) / 14);
+      const mat = new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.95,
+      });
+      const mesh = new THREE.Mesh(geom, mat);
+      mesh.position.set(x, 0.32, z);
+      this.root.add(mesh);
+      this.burstParticles.push({
+        mesh,
+        vx: Math.cos(angle) * spd,
+        vy: upwardSpeed * (0.65 + ((i * 19) % 10) / 16),
+        vz: Math.sin(angle) * spd,
+        age: 0,
+        duration: 0.48 + (i % 3) * 0.1,
+        gravity: 9.8,
+      });
+    }
+  }
+
+  public spawnBoyAttackArc(x: number, z: number, rotY: number): void {
+    const arcGeom = new THREE.RingGeometry(0.75, 2.55, 16, 1, -Math.PI / 3, (Math.PI * 2) / 3);
+    arcGeom.rotateX(-Math.PI / 2);
+    const arcMat = new THREE.MeshBasicMaterial({
+      color: PALETTE.techCyan,
+      transparent: true,
+      opacity: 0.9,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const arcMesh = new THREE.Mesh(arcGeom, arcMat);
+    arcMesh.position.set(x, 0.45, z);
+    arcMesh.rotation.y = rotY - Math.PI / 2;
+    this.root.add(arcMesh);
+    this.transientFx.push({
+      mesh: arcMesh,
+      age: 0,
+      duration: 0.26,
+      maxScale: 0.35,
+    });
+
+    const frontX = x + Math.sin(rotY) * 1.45;
+    const frontZ = z + Math.cos(rotY) * 1.45;
+    this.spawnParticleBurst(frontX, frontZ, PALETTE.techCyan, 10, 3.8, 2.4, 0.075);
+  }
+
+  public spawnBotScanPulse(x: number, z: number): void {
+    const mat = new THREE.MeshBasicMaterial({
+      color: PALETTE.techCyan,
+      transparent: true,
+      opacity: 0.55,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(new THREE.RingGeometry(0.45, 0.65, 24), mat);
+    mesh.position.set(x, 0.1, z);
+    mesh.rotation.x = -Math.PI / 2;
+    this.root.add(mesh);
+    this.transientFx.push({
+      mesh,
+      age: 0,
+      duration: 0.85,
+      maxScale: 6.0,
+    });
   }
 
   public buildWorld(world: WorldState): void {
@@ -869,25 +1086,68 @@ export class WorldMesh {
   public updateDayVisuals(params: {
     visorActive: boolean;
     boyPos: { x: number; z: number };
+    boyRotY: number;
+    boyMoving: boolean;
     boyDashing: boolean;
+    nearestPickupTarget: { x: number; z: number } | null;
     decoyPos: { x: number; z: number } | null;
-    enemies: Array<{ id: string; x: number; z: number; rotY: number; alert: boolean }>;
+    enemies: Array<{
+      id: string;
+      x: number;
+      z: number;
+      rotY: number;
+      alert: boolean;
+      stunned: boolean;
+      disabled: boolean;
+    }>;
+    dt: number;
     elapsed: number;
   }): void {
     this.visorLayer.visible = params.visorActive;
+
+    // Boy walk bounce & tilt
+    if (params.boyMoving) {
+      this.boyWalkPhase += params.dt * 14;
+      this.boyVisual.position.y = Math.abs(Math.sin(this.boyWalkPhase)) * 0.14 + this.boyJumpOffset;
+      this.boyVisual.rotation.z = Math.sin(this.boyWalkPhase) * 0.08;
+      this.boyVisual.rotation.x = params.boyDashing ? 0.24 : 0.08;
+    } else {
+      this.boyVisual.position.y =
+        this.boyVisual.position.y * Math.max(0, 1 - params.dt * 12) + this.boyJumpOffset;
+      this.boyVisual.rotation.z *= Math.max(0, 1 - params.dt * 12);
+      this.boyVisual.rotation.x *= Math.max(0, 1 - params.dt * 12);
+    }
+    if (this.boyJumpOffset > 0) {
+      this.boyJumpOffset = Math.max(0, this.boyJumpOffset - params.dt * 1.8);
+    }
+
+    // Objective compass pointer toward nearest undiscovered hardware pickup
+    if (params.nearestPickupTarget) {
+      this.boyCompassPivot.visible = true;
+      const dx = params.nearestPickupTarget.x - params.boyPos.x;
+      const dz = params.nearestPickupTarget.z - params.boyPos.z;
+      this.boyCompassPivot.rotation.y = Math.atan2(dx, dz);
+      this.boyCompassPivot.position.y = 0.14 + Math.sin(params.elapsed * 5) * 0.04;
+    } else {
+      this.boyCompassPivot.visible = false;
+    }
+
     for (const enemy of params.enemies) {
       const entry = this.enemyMap.get(enemy.id);
       if (entry) {
-        entry.root.position.set(enemy.x, 0, enemy.z);
-        entry.root.rotation.y = enemy.rotY;
+        entry.root.visible = !enemy.disabled;
+        entry.root.position.set(enemy.x, enemy.stunned ? Math.abs(Math.sin(params.elapsed * 22)) * 0.08 : 0, enemy.z);
+        entry.root.rotation.y = enemy.stunned ? enemy.rotY + Math.sin(params.elapsed * 26) * 0.35 : enemy.rotY;
         const ringMat = entry.alertRing.material;
         if (ringMat instanceof THREE.MeshBasicMaterial) {
-          ringMat.opacity = enemy.alert ? 0.85 : 0.25;
+          ringMat.color.setHex(enemy.stunned ? PALETTE.campWarm : enemy.alert ? PALETTE.dangerRed : PALETTE.campEmber);
+          ringMat.opacity = enemy.stunned ? 0.9 : enemy.alert ? 0.85 : 0.25;
         }
-        entry.alertRing.scale.setScalar(enemy.alert ? 1.25 : 1.0);
+        entry.alertRing.scale.setScalar(enemy.stunned ? 1.45 : enemy.alert ? 1.25 : 1.0);
       }
       const cone = this.visorCones.get(enemy.id);
       if (cone) {
+        cone.visible = !enemy.disabled && !enemy.stunned;
         cone.position.set(enemy.x, 0.08, enemy.z);
         cone.rotation.y = enemy.rotY;
       }
@@ -990,11 +1250,39 @@ export class WorldMesh {
   }
 
   public update(dt: number, elapsed: number): void {
-    // Campfire flame flicker
-    const flickerA = 1 + Math.sin(elapsed * 9.5) * 0.14 + Math.cos(elapsed * 15.2) * 0.08;
-    const flickerB = 1 + Math.cos(elapsed * 11.3) * 0.16;
-    this.flameA.scale.set(1, flickerA, 1);
-    this.flameB.scale.set(1, flickerB, 1);
+    // Vivid campfire flame dance + rising ember sparks
+    const flickerA = 1 + Math.sin(elapsed * 11.5) * 0.26 + Math.cos(elapsed * 18.2) * 0.14;
+    const flickerB = 1 + Math.cos(elapsed * 13.7) * 0.3 + Math.sin(elapsed * 21.1) * 0.12;
+    const flickerInner = 1 + Math.sin(elapsed * 16.4) * 0.32;
+    this.flameA.scale.set(1 + Math.sin(elapsed * 8.2) * 0.1, flickerA, 1 + Math.cos(elapsed * 9.1) * 0.1);
+    this.flameA.rotation.y = elapsed * 1.1;
+    this.flameA.rotation.z = Math.sin(elapsed * 7.3) * 0.12;
+
+    this.flameB.scale.set(1 + Math.cos(elapsed * 9.5) * 0.12, flickerB, 1);
+    this.flameB.rotation.z = -0.14 + Math.cos(elapsed * 10.2) * 0.16;
+
+    this.flameInner.scale.set(1, flickerInner, 1);
+    const glowMat = this.fireGroundGlow.material;
+    if (glowMat instanceof THREE.MeshBasicMaterial) {
+      glowMat.opacity = 0.2 + Math.sin(elapsed * 10.5) * 0.08;
+    }
+    this.fireGroundGlow.scale.setScalar(1 + Math.sin(elapsed * 9.0) * 0.09);
+
+    for (const spark of this.emberSparks) {
+      const life = (elapsed * spark.speed + spark.phase) % 1;
+      const swirl = spark.angle + life * 3.8;
+      const radial = spark.radius + life * 0.28;
+      spark.mesh.position.set(
+        Math.cos(swirl) * radial,
+        0.24 + life * 1.85,
+        Math.sin(swirl) * radial
+      );
+      spark.mesh.scale.setScalar(Math.max(0.05, 1 - life * 0.85));
+      const mat = spark.mesh.material;
+      if (mat instanceof THREE.MeshBasicMaterial) {
+        mat.opacity = Math.sin(life * Math.PI) * 0.95;
+      }
+    }
 
     // Loot bob & spin
     let idx = 0;
@@ -1052,9 +1340,46 @@ export class WorldMesh {
         }
       }
     }
+    // Burst particles
+    for (let i = this.burstParticles.length - 1; i >= 0; i--) {
+      const p = this.burstParticles[i];
+      if (!p) continue;
+      p.age += dt;
+      const progress = p.age / p.duration;
+      if (progress >= 1) {
+        this.root.remove(p.mesh);
+        p.mesh.geometry.dispose();
+        if (p.mesh.material instanceof THREE.Material) {
+          p.mesh.material.dispose();
+        }
+        this.burstParticles.splice(i, 1);
+      } else {
+        p.vy -= p.gravity * dt;
+        p.mesh.position.x += p.vx * dt;
+        p.mesh.position.y = Math.max(0.04, p.mesh.position.y + p.vy * dt);
+        p.mesh.position.z += p.vz * dt;
+        p.mesh.rotation.x += dt * 7;
+        p.mesh.rotation.y += dt * 5;
+        p.mesh.scale.setScalar(Math.max(0.1, 1 - progress * 0.85));
+        const mat = p.mesh.material;
+        if (mat instanceof THREE.MeshBasicMaterial) {
+          mat.opacity = 1 - progress;
+        }
+      }
+    }
   }
 
   public dispose(): void {
+    while (this.burstParticles.length > 0) {
+      const p = this.burstParticles.pop();
+      if (p) {
+        this.root.remove(p.mesh);
+        p.mesh.geometry.dispose();
+        if (p.mesh.material instanceof THREE.Material) {
+          p.mesh.material.dispose();
+        }
+      }
+    }
     while (this.transientFx.length > 0) {
       const fx = this.transientFx.pop();
       if (fx) {

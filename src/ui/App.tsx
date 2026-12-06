@@ -6,6 +6,7 @@ import {
   resolveLlmEnvConfig,
 } from "../ai";
 import {
+  BeaconId,
   BotScript,
   GadgetId,
   GamePhase,
@@ -24,6 +25,7 @@ import {
   createInitialCampaignState,
   installHardware,
   placeBeacon,
+  removeBeacon,
   salvageHardwarePickup,
   simulateNight,
   validateBotScript,
@@ -122,14 +124,19 @@ export function App() {
     boyMaxHp: 100,
     isMoving: false,
     isDashing: false,
+    attackCooldownRemaining: 0,
     bootsCooldownRemaining: 0,
     decoyCooldownRemaining: 0,
     decoyActiveRemaining: 0,
     nearbyPickup: null,
+    nearestBeacon: null,
+    nearestUndiscovered: null,
+    nearbyEnemyCount: 0,
     activeZone: 0,
     hasMovedSinceSpawn: false,
     lastNotice: null,
   });
+  const [soundMuted, setSoundMuted] = useState(false);
 
   const [replayHud, setReplayHud] = useState<ReplayHudSnapshot>({
     isPlaying: false,
@@ -189,7 +196,46 @@ export function App() {
       campaignRef.current = next;
       setCampaign(next);
       viewerRef.current?.syncWorld(next.world, next.craftedGadgets);
+      viewerRef.current?.emitDayActionFx("beacon_place", pos);
       viewerRef.current?.setDayNotice(`Beacon ${res.beacon.id} platziert!`);
+    },
+    [showcaseScenario]
+  );
+
+  const handleRemoveBeacon = useCallback(
+    (beaconId: BeaconId): void => {
+      if (showcaseScenario) return;
+      const current = campaignRef.current;
+      const targetBeacon = current.world.beacons.find((b) => b.id === beaconId);
+      const nextWorld = removeBeacon(current.world, beaconId);
+      if (nextWorld === current.world) return;
+      const next: CampaignState = { ...current, world: nextWorld };
+      campaignRef.current = next;
+      setCampaign(next);
+      viewerRef.current?.syncWorld(next.world, next.craftedGadgets);
+      viewerRef.current?.emitDayActionFx(
+        "beacon_remove",
+        targetBeacon ? { x: targetBeacon.x, z: targetBeacon.z } : undefined
+      );
+      viewerRef.current?.setDayNotice(`Beacon ${beaconId} entfernt.`);
+    },
+    [showcaseScenario]
+  );
+
+  const handleBonusScrap = useCallback(
+    (amount: number): void => {
+      if (showcaseScenario || amount <= 0) return;
+      setCampaign((prev) => {
+        const next: CampaignState = {
+          ...prev,
+          resources: {
+            ...prev.resources,
+            scrap: prev.resources.scrap + amount,
+          },
+        };
+        campaignRef.current = next;
+        return next;
+      });
     },
     [showcaseScenario]
   );
@@ -198,6 +244,9 @@ export function App() {
     (hardwareId: HardwareId): void => {
       if (showcaseScenario) return;
       const current = campaignRef.current;
+      const pickupPos = current.world.hardwarePickups.find(
+        (p) => p.hardwareId === hardwareId
+      );
       const res = salvageHardwarePickup(current.world, hardwareId);
       if (!res.salvaged) return;
       const nextRecovered = current.recoveredHardware.includes(hardwareId)
@@ -211,6 +260,10 @@ export function App() {
       campaignRef.current = next;
       setCampaign(next);
       viewerRef.current?.syncWorld(next.world, next.craftedGadgets);
+      viewerRef.current?.emitDayActionFx(
+        "salvage",
+        pickupPos ? { x: pickupPos.x, z: pickupPos.z } : undefined
+      );
       viewerRef.current?.setDayNotice(
         `Hardware geborgen: ${HARDWARE_CATALOG[hardwareId].name}!`
       );
@@ -249,13 +302,16 @@ export function App() {
       nightResult: showcaseScenario?.nightResult,
       autoStartReplay: boot.showcaseMode === "night_replay",
       onPlaceBeacon: handlePlaceBeaconAt,
+      onRemoveBeacon: handleRemoveBeacon,
       onSalvageHardware: handleSalvageHardware,
+      onBonusScrap: handleBonusScrap,
     }).then((viewer) => {
       if (disposed) {
         viewer.dispose();
         return;
       }
       viewerRef.current = viewer;
+      setSoundMuted(viewer.isMuted());
       unsubHud = viewer.subscribeHud(setReplayHud);
       unsubStatus = viewer.subscribeStatus(setViewerStatus);
       unsubDay = viewer.subscribeDayHud(setDayHud);
@@ -269,7 +325,7 @@ export function App() {
       viewerRef.current?.dispose();
       viewerRef.current = null;
     };
-  }, [boot, showcaseScenario, handlePlaceBeaconAt, handleSalvageHardware]);
+  }, [boot, showcaseScenario, handlePlaceBeaconAt, handleRemoveBeacon, handleSalvageHardware, handleBonusScrap]);
 
   const setCampaignPhase = useCallback((phase: GamePhase): void => {
     setCampaign((prev) => ({ ...prev, phase }));
@@ -410,6 +466,7 @@ export function App() {
     setViewerMode("day");
     viewerRef.current?.setMode("day");
     viewerRef.current?.setDayInputEnabled(false);
+    viewerRef.current?.playMorningChord();
 
     if (appliedNightDayRef.current === nightResult.day && morningReport) {
       return;
@@ -589,6 +646,17 @@ export function App() {
                     Morgenbericht
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    const muted = viewerRef.current?.toggleMute() ?? false;
+                    setSoundMuted(muted);
+                  }}
+                  title="Ton umschalten"
+                >
+                  {soundMuted ? "Ton: Aus" : "Ton: An"}
+                </button>
               </>
             )}
           </div>
@@ -624,6 +692,9 @@ export function App() {
               recoveredHardware={campaign.recoveredHardware}
               unlockedGadgets={activeGadgets}
               onPlaceBeacon={() => viewerRef.current?.triggerPlaceBeacon()}
+              onRemoveBeacon={handleRemoveBeacon}
+              onRemoveNearestBeacon={() => viewerRef.current?.triggerRemoveNearestBeacon()}
+              onAttack={() => viewerRef.current?.triggerAttack()}
               onSalvageNearby={() => viewerRef.current?.triggerSalvageNearby()}
               onTriggerDash={() => viewerRef.current?.triggerDash()}
               onTriggerDecoy={() => viewerRef.current?.triggerDecoy()}

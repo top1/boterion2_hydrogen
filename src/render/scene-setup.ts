@@ -17,6 +17,8 @@ export interface SceneRig {
   zoomBy(delta: number): void;
   resetCamera(): void;
   snapCamera(): void;
+  addCameraShake(intensity: number): void;
+  setTargetFov(fov: number): void;
   resize(width: number, height: number): void;
   update(dt: number, elapsed: number): void;
   render(): void;
@@ -85,6 +87,8 @@ export function createSceneRig(container: HTMLElement): SceneRig {
   let cameraMode: CameraMode = "camp_overview";
   let zoomDistance = DEFAULT_ZOOM;
   let orbitAngleOffset = 0;
+  let shakeIntensity = 0;
+  let targetFov = 42;
 
   const followTarget = new THREE.Vector3(0, 0.5, 0);
   const closeupTarget = new THREE.Vector3(1.2, 0.88, 1.1);
@@ -234,6 +238,12 @@ export function createSceneRig(container: HTMLElement): SceneRig {
       camera.position.copy(desiredCameraPos);
       camera.lookAt(currentLookAt);
     },
+    addCameraShake(intensity: number): void {
+      shakeIntensity = Math.min(0.85, Math.max(shakeIntensity, intensity));
+    },
+    setTargetFov(fov: number): void {
+      targetFov = fov;
+    },
     resize(nextWidth: number, nextHeight: number): void {
       const w = Math.max(nextWidth, 1);
       const h = Math.max(nextHeight, 1);
@@ -246,14 +256,33 @@ export function createSceneRig(container: HTMLElement): SceneRig {
       const alpha = 1 - Math.exp(-Math.min(dt, 0.1) * 7.5);
       camera.position.lerp(desiredCameraPos, alpha);
       currentLookAt.lerp(desiredLookAt, alpha);
+
+      if (Math.abs(camera.fov - targetFov) > 0.05) {
+        camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 10);
+        camera.updateProjectionMatrix();
+      }
+
+      if (shakeIntensity > 0.005) {
+        const sx = Math.sin(elapsed * 57.3) * shakeIntensity;
+        const sy = Math.cos(elapsed * 49.7) * shakeIntensity * 0.6;
+        const sz = Math.sin(elapsed * 63.1) * shakeIntensity;
+        camera.position.x += sx;
+        camera.position.y += sy;
+        camera.position.z += sz;
+        shakeIntensity *= Math.max(0, 1 - dt * 11);
+      } else {
+        shakeIntensity = 0;
+      }
+
       camera.lookAt(currentLookAt);
 
       // Campfire warm flicker
       if (currentMood === "night") {
         campPointLight.intensity =
-          8.8 + Math.sin(elapsed * 8.4) * 1.4 + Math.cos(elapsed * 14.1) * 0.7;
+          9.4 + Math.sin(elapsed * 9.8) * 1.9 + Math.cos(elapsed * 17.3) * 1.1;
       } else {
-        campPointLight.intensity = 1.6 + Math.sin(elapsed * 6.0) * 0.2;
+        campPointLight.intensity =
+          2.2 + Math.sin(elapsed * 8.4) * 0.55 + Math.cos(elapsed * 14.2) * 0.3;
       }
     },
     render(): void {

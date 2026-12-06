@@ -24,10 +24,18 @@ test.describe("Boy & Bot M6 End-to-End 3-Day Loop", () => {
     await expect(shell).toHaveAttribute("data-game-phase", "DAY");
     await expect(shell).toHaveAttribute("data-game-day", "1");
 
-    // Walk Boy outward with keyboard WASD and place Beacon B1 using 'B'
+    // Turn Boy right with D, walk forward with W, fire Pulse Attack with J, place Beacon B1, test remove with X, re-place B1
     await page.keyboard.down("KeyD");
-    await page.waitForTimeout(450);
+    await page.waitForTimeout(260);
     await page.keyboard.up("KeyD");
+    await page.keyboard.down("KeyW");
+    await page.waitForTimeout(450);
+    await page.keyboard.up("KeyW");
+    await page.keyboard.press("KeyJ");
+    await page.keyboard.press("KeyB");
+    await expect(page.getByTestId("beacon-count-badge")).toContainText("Beacons: 1 / 3");
+    await page.keyboard.press("KeyX");
+    await expect(page.getByTestId("beacon-count-badge")).toContainText("Beacons: 0 / 3");
     await page.keyboard.press("KeyB");
     await expect(page.getByTestId("beacon-count-badge")).toContainText("Beacons: 1 / 3");
 
