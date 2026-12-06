@@ -10,7 +10,10 @@
     "typecheck": "tsc --noEmit",
     "lint:arch": "node tools/lint-arch.mjs",
     "test": "vitest run",
-    "verify": "npm run typecheck && npm run lint:arch && npm run test"
+    "sim:smoke": "tsx tools/sim-smoke.ts",
+    "ai:playtest": "tsx tools/ai-playtest.ts",
+    "verify:visual": "node tools/verify-visual.mjs",
+    "verify": "npm run typecheck && npm run lint:arch && npm run test && npm run verify:visual"
   },
   "dependencies": {
     "react": "^19.0.0",

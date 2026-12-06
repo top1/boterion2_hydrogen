@@ -1,0 +1,890 @@
+import * as THREE from "three";
+import {
+  Beacon,
+  Enemy,
+  HardwarePickup,
+  HazardZone,
+  LootNode,
+  Obstacle,
+  ReplayEnemy,
+  ReplayEvent,
+  WORLD_SIZE,
+  WorldState,
+} from "../contracts";
+import { hasExternalAssetManifest, loadGltfAsset } from "./asset-loader";
+import { PALETTE } from "./palette";
+
+function makeFlatMat(
+  color: number,
+  options?: {
+    emissive?: number;
+    emissiveIntensity?: number;
+    roughness?: number;
+    metalness?: number;
+    transparent?: boolean;
+    opacity?: number;
+    side?: THREE.Side;
+    depthWrite?: boolean;
+  }
+): THREE.MeshStandardMaterial {
+  return new THREE.MeshStandardMaterial({
+    color,
+    flatShading: true,
+    roughness: options?.roughness ?? 0.78,
+    metalness: options?.metalness ?? 0.14,
+    emissive: options?.emissive ?? 0x000000,
+    emissiveIntensity: options?.emissiveIntensity ?? 0,
+    transparent: options?.transparent ?? false,
+    opacity: options?.opacity ?? 1,
+    side: options?.side ?? THREE.FrontSide,
+    depthWrite: options?.depthWrite ?? true,
+  });
+}
+
+function addMesh(
+  parent: THREE.Object3D,
+  geometry: THREE.BufferGeometry,
+  material: THREE.Material,
+  pos: [number, number, number],
+  rot?: [number, number, number],
+  shadows = true
+): THREE.Mesh {
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.position.set(pos[0], pos[1], pos[2]);
+  if (rot) {
+    mesh.rotation.set(rot[0], rot[1], rot[2]);
+  }
+  mesh.castShadow = shadows;
+  mesh.receiveShadow = shadows;
+  parent.add(mesh);
+  return mesh;
+}
+
+function disposeTree(root: THREE.Object3D): void {
+  root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh) {
+      obj.geometry.dispose();
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        m.dispose();
+      }
+    }
+  });
+}
+
+function createTerrainMesh(campSafeRadius: number): THREE.Group {
+  const terrain = new THREE.Group();
+  terrain.name = "terrain_diorama";
+
+  // Diorama plinth underneath [-32, +32]
+  const plinth = addMesh(
+    terrain,
+    new THREE.BoxGeometry(WORLD_SIZE + 2, 1.4, WORLD_SIZE + 2),
+    makeFlatMat(PALETTE.terrainDeep, { roughness: 0.92, metalness: 0.08 }),
+    [0, -0.72, 0]
+  );
+  plinth.castShadow = false;
+
+  // Zone 3 Base (24 < d <= 32)
+  const z3Plane = addMesh(
+    terrain,
+    new THREE.BoxGeometry(WORLD_SIZE, 0.04, WORLD_SIZE),
+    makeFlatMat(PALETTE.terrainDeep, { roughness: 0.9, metalness: 0.05 }),
+    [0, -0.02, 0]
+  );
+  z3Plane.castShadow = false;
+
+  // Zone 2 Disc (14 < d <= 24)
+  const z2Disc = addMesh(
+    terrain,
+    new THREE.CylinderGeometry(24, 24, 0.04, 32),
+    makeFlatMat(PALETTE.terrainMoss, { roughness: 0.88, metalness: 0.06 }),
+    [0, -0.005, 0]
+  );
+  z2Disc.castShadow = false;
+
+  // Zone 1 Disc (5 < d <= 14)
+  const z1Disc = addMesh(
+    terrain,
+    new THREE.CylinderGeometry(14, 14, 0.05, 32),
+    makeFlatMat(PALETTE.terrainRuin, { roughness: 0.85, metalness: 0.08 }),
+    [0, 0.0, 0]
+  );
+  z1Disc.castShadow = false;
+
+  // Camp Safe Sanctuary Disc (r <= 5)
+  const campDisc = addMesh(
+    terrain,
+    new THREE.CylinderGeometry(campSafeRadius, campSafeRadius, 0.07, 24),
+    makeFlatMat(PALETTE.terrainStone, { roughness: 0.82, metalness: 0.08 }),
+    [0, 0.01, 0]
+  );
+  campDisc.castShadow = false;
+
+  // Clear Zone Ring Borders for diorama readability
+  const ringConfigs: Array<{ radius: number; width: number; color: number; emissive: number; intensity: number }> = [
+    { radius: campSafeRadius, width: 0.14, color: PALETTE.campWarm, emissive: PALETTE.campWarm, intensity: 0.45 },
+    { radius: 14, width: 0.14, color: PALETTE.botLight, emissive: PALETTE.techCyan, intensity: 0.18 },
+    { radius: 24, width: 0.16, color: PALETTE.campEmber, emissive: PALETTE.campEmber, intensity: 0.35 },
+  ];
+  for (const cfg of ringConfigs) {
+    const ring = addMesh(
+      terrain,
+      new THREE.RingGeometry(cfg.radius - cfg.width, cfg.radius + cfg.width, 48),
+      makeFlatMat(cfg.color, {
+        emissive: cfg.emissive,
+        emissiveIntensity: cfg.intensity,
+        side: THREE.DoubleSide,
+      }),
+      [0, 0.062, 0],
+      [-Math.PI / 2, 0, 0],
+      false
+    );
+    ring.receiveShadow = true;
+  }
+
+  return terrain;
+}
+
+function createShelterMesh(): THREE.Group {
+  const shelter = new THREE.Group();
+  shelter.name = "camp_shelter";
+  shelter.position.set(-2.7, 0, -2.4);
+  shelter.rotation.y = Math.PI / 4;
+
+  const wallMat = makeFlatMat(PALETTE.terrainRuin, { roughness: 0.85 });
+  const trimMat = makeFlatMat(PALETTE.botDark, { roughness: 0.7, metalness: 0.3 });
+  const roofMat = makeFlatMat(PALETTE.campWarm, { roughness: 0.7 });
+  const windowGlow = makeFlatMat(PALETTE.campWarm, {
+    emissive: PALETTE.campWarm,
+    emissiveIntensity: 1.5,
+  });
+
+  // Base bunker cabin
+  addMesh(shelter, new THREE.BoxGeometry(2.1, 1.35, 1.75), wallMat, [0, 0.675, 0]);
+  // Reinforced metal corners
+  addMesh(shelter, new THREE.BoxGeometry(2.22, 0.2, 1.88), trimMat, [0, 0.1, 0]);
+  // Pitched roof
+  addMesh(
+    shelter,
+    new THREE.ConeGeometry(1.68, 0.9, 4),
+    roofMat,
+    [0, 1.76, 0],
+    [0, Math.PI / 4, 0]
+  );
+  // Doorway facing campfire (+Z)
+  addMesh(shelter, new THREE.BoxGeometry(0.62, 0.92, 0.12), trimMat, [0, 0.46, 0.86]);
+  // Glowing lookout window
+  addMesh(shelter, new THREE.BoxGeometry(0.45, 0.32, 0.1), windowGlow, [0.58, 0.82, 0.86]);
+  // Radio mast on roof
+  addMesh(shelter, new THREE.CylinderGeometry(0.03, 0.04, 0.95, 6), trimMat, [-0.55, 2.0, -0.35]);
+  addMesh(
+    shelter,
+    new THREE.SphereGeometry(0.06, 6, 6),
+    makeFlatMat(PALETTE.techCyan, { emissive: PALETTE.techCyan, emissiveIntensity: 1.4 }),
+    [-0.55, 2.5, -0.35]
+  );
+
+  return shelter;
+}
+
+function createCampfireGreybox(): { group: THREE.Group; flameA: THREE.Mesh; flameB: THREE.Mesh } {
+  const group = new THREE.Group();
+  group.name = "camp_fire";
+
+  const stoneMat = makeFlatMat(PALETTE.botDark, { roughness: 0.9 });
+  const logMat = makeFlatMat(0x5d4037, { roughness: 0.9 });
+  const emberMat = makeFlatMat(PALETTE.campEmber, {
+    emissive: PALETTE.campEmber,
+    emissiveIntensity: 1.8,
+  });
+  const flameMat = makeFlatMat(PALETTE.campWarm, {
+    emissive: PALETTE.campWarm,
+    emissiveIntensity: 2.2,
+  });
+
+  // Ring of 8 stones
+  for (let i = 0; i < 8; i++) {
+    const angle = (i / 8) * Math.PI * 2;
+    addMesh(
+      group,
+      new THREE.DodecahedronGeometry(0.16, 0),
+      stoneMat,
+      [Math.cos(angle) * 0.52, 0.1, Math.sin(angle) * 0.52],
+      [i * 0.4, angle, 0]
+    );
+  }
+  // Crossed logs
+  addMesh(group, new THREE.CylinderGeometry(0.07, 0.08, 0.72, 6), logMat, [0, 0.14, 0], [Math.PI / 2.6, 0.4, 0]);
+  addMesh(group, new THREE.CylinderGeometry(0.07, 0.08, 0.72, 6), logMat, [0, 0.14, 0], [Math.PI / 2.6, -0.8, 0]);
+
+  const flameA = addMesh(group, new THREE.ConeGeometry(0.24, 0.58, 5), flameMat, [0, 0.36, 0], undefined, false);
+  const flameB = addMesh(group, new THREE.ConeGeometry(0.18, 0.44, 5), emberMat, [0.06, 0.3, -0.04], [0.1, 0.7, -0.1], false);
+
+  return { group, flameA, flameB };
+}
+
+function createBoyGreybox(): THREE.Group {
+  const boy = new THREE.Group();
+  boy.name = "boy_actor";
+
+  const bootMat = makeFlatMat(PALETTE.terrainDeep, { roughness: 0.8 });
+  const pantsMat = makeFlatMat(PALETTE.terrainRuin, { roughness: 0.8 });
+  const tunicMat = makeFlatMat(PALETTE.boyTunic, { roughness: 0.65 });
+  const skinMat = makeFlatMat(PALETTE.boySkin, { roughness: 0.7 });
+  const hairMat = makeFlatMat(PALETTE.boyHair, { roughness: 0.85 });
+  const packMat = makeFlatMat(PALETTE.botLight, { roughness: 0.6 });
+  const scannerMat = makeFlatMat(PALETTE.techCyan, {
+    emissive: PALETTE.techCyan,
+    emissiveIntensity: 1.4,
+  });
+
+  // Boots & legs (resting on y = 0)
+  addMesh(boy, new THREE.BoxGeometry(0.15, 0.24, 0.22), bootMat, [0.11, 0.12, 0.02]);
+  addMesh(boy, new THREE.BoxGeometry(0.15, 0.24, 0.22), bootMat, [-0.11, 0.12, 0.02]);
+  addMesh(boy, new THREE.BoxGeometry(0.14, 0.22, 0.16), pantsMat, [0.11, 0.32, 0]);
+  addMesh(boy, new THREE.BoxGeometry(0.14, 0.22, 0.16), pantsMat, [-0.11, 0.32, 0]);
+
+  // Adventurer tunic & backpack
+  addMesh(boy, new THREE.CylinderGeometry(0.18, 0.24, 0.46, 7), tunicMat, [0, 0.62, 0]);
+  addMesh(boy, new THREE.BoxGeometry(0.32, 0.36, 0.2), packMat, [0, 0.68, -0.22]);
+  // Arms
+  addMesh(boy, new THREE.BoxGeometry(0.12, 0.34, 0.12), tunicMat, [0.24, 0.62, 0.04], [0, 0, -0.2]);
+  addMesh(boy, new THREE.BoxGeometry(0.12, 0.34, 0.12), tunicMat, [-0.24, 0.62, 0.04], [0, 0, 0.2]);
+  // Wrist scanner
+  addMesh(boy, new THREE.BoxGeometry(0.14, 0.09, 0.14), scannerMat, [0.26, 0.48, 0.06]);
+
+  // Head & cap
+  addMesh(boy, new THREE.DodecahedronGeometry(0.22, 0), skinMat, [0, 1.03, 0.02]);
+  addMesh(boy, new THREE.SphereGeometry(0.24, 7, 5, 0, Math.PI * 2, 0, Math.PI * 0.6), hairMat, [0, 1.08, 0]);
+  addMesh(boy, new THREE.BoxGeometry(0.32, 0.06, 0.22), tunicMat, [0, 1.13, 0.14]);
+
+  return boy;
+}
+
+function createObstacleGreybox(obs: Obstacle): THREE.Group {
+  const group = new THREE.Group();
+  group.name = obs.id;
+  group.position.set(obs.x, 0, obs.z);
+
+  const scale = obs.radius;
+
+  if (obs.kind === "rock") {
+    const rockMat = makeFlatMat(obs.zone === 3 ? PALETTE.botDark : PALETTE.terrainStone, { roughness: 0.9 });
+    const accentMat = makeFlatMat(PALETTE.botMid, { roughness: 0.88 });
+    addMesh(group, new THREE.DodecahedronGeometry(scale * 0.85, 0), rockMat, [0, scale * 0.45, 0], [0.2, 0.6, 0.1]);
+    addMesh(
+      group,
+      new THREE.DodecahedronGeometry(scale * 0.52, 0),
+      accentMat,
+      [scale * 0.4, scale * 0.28, -scale * 0.2],
+      [0.4, 1.1, 0]
+    );
+  } else if (obs.kind === "ruin") {
+    const stoneMat = makeFlatMat(PALETTE.terrainRuin, { roughness: 0.85 });
+    const trimMat = makeFlatMat(PALETTE.botLight, { roughness: 0.7 });
+    const pillarH = 1.45 * scale;
+    addMesh(group, new THREE.BoxGeometry(scale * 0.55, pillarH, scale * 0.55), stoneMat, [-scale * 0.35, pillarH / 2, 0]);
+    addMesh(group, new THREE.BoxGeometry(scale * 0.55, pillarH * 0.72, scale * 0.55), stoneMat, [scale * 0.35, pillarH * 0.36, 0.15]);
+    addMesh(group, new THREE.BoxGeometry(scale * 1.35, scale * 0.28, scale * 0.65), trimMat, [0, pillarH * 0.85, 0.05], [0, 0, -0.18]);
+  } else {
+    const trunkMat = makeFlatMat(PALETTE.botDark, { roughness: 0.92 });
+    const leafColor = obs.zone === 1 ? PALETTE.dayGrassAccent : PALETTE.terrainMoss;
+    const leafMat = makeFlatMat(leafColor, { roughness: 0.82 });
+    addMesh(group, new THREE.CylinderGeometry(scale * 0.16, scale * 0.24, scale * 1.1, 6), trunkMat, [0, scale * 0.55, 0]);
+    addMesh(group, new THREE.ConeGeometry(scale * 0.85, scale * 1.15, 6), leafMat, [0, scale * 1.3, 0]);
+    addMesh(group, new THREE.ConeGeometry(scale * 0.62, scale * 0.95, 6), leafMat, [0, scale * 1.85, 0]);
+  }
+
+  return group;
+}
+
+function createLootGreybox(loot: LootNode): { root: THREE.Group; spinner: THREE.Object3D } {
+  const root = new THREE.Group();
+  root.name = loot.id;
+  root.position.set(loot.x, 0, loot.z);
+
+  const spinner = new THREE.Group();
+  spinner.position.set(0, 0.48, 0);
+
+  if (loot.tier === 1) {
+    const scrapMat = makeFlatMat(PALETTE.botMid, { roughness: 0.55, metalness: 0.5 });
+    const glowMat = makeFlatMat(PALETTE.campWarm, {
+      emissive: PALETTE.campWarm,
+      emissiveIntensity: 1.2,
+    });
+    addMesh(spinner, new THREE.BoxGeometry(0.45, 0.32, 0.45), scrapMat, [0, 0, 0], [0.2, 0.4, 0.1]);
+    addMesh(spinner, new THREE.OctahedronGeometry(0.18, 0), glowMat, [0.16, 0.2, 0.12]);
+  } else if (loot.tier === 2) {
+    const coreMat = makeFlatMat(PALETTE.techCyan, {
+      emissive: PALETTE.techCyan,
+      emissiveIntensity: 1.8,
+      roughness: 0.25,
+    });
+    addMesh(spinner, new THREE.OctahedronGeometry(0.32, 0), coreMat, [0, 0.08, 0]);
+    addMesh(
+      root,
+      new THREE.RingGeometry(0.36, 0.48, 16),
+      makeFlatMat(PALETTE.techCyan, {
+        emissive: PALETTE.techCyan,
+        emissiveIntensity: 1.0,
+        side: THREE.DoubleSide,
+      }),
+      [0, 0.05, 0],
+      [-Math.PI / 2, 0, 0],
+      false
+    );
+  } else {
+    const rareMat = makeFlatMat(PALETTE.techCyan, {
+      emissive: PALETTE.techCyan,
+      emissiveIntensity: 2.2,
+      roughness: 0.2,
+    });
+    const ringMat = makeFlatMat(PALETTE.campWarm, {
+      emissive: PALETTE.campWarm,
+      emissiveIntensity: 1.5,
+    });
+    addMesh(spinner, new THREE.OctahedronGeometry(0.4, 0), rareMat, [0, 0.15, 0]);
+    addMesh(spinner, new THREE.TorusGeometry(0.45, 0.05, 6, 12), ringMat, [0, 0.15, 0], [Math.PI / 3, 0, 0]);
+  }
+
+  root.add(spinner);
+  root.visible = !loot.collected;
+  return { root, spinner };
+}
+
+function createHardwarePickupMesh(pickup: HardwarePickup): { root: THREE.Group; crystal: THREE.Object3D } {
+  const root = new THREE.Group();
+  root.name = pickup.id;
+  root.position.set(pickup.x, 0, pickup.z);
+
+  const frameMat = makeFlatMat(PALETTE.campWarm, {
+    emissive: PALETTE.campWarm,
+    emissiveIntensity: 0.55,
+    roughness: 0.45,
+  });
+  const baseMat = makeFlatMat(PALETTE.botDark, { roughness: 0.65, metalness: 0.4 });
+  const holoMat = makeFlatMat(PALETTE.techCyan, {
+    emissive: PALETTE.techCyan,
+    emissiveIntensity: 1.8,
+  });
+
+  addMesh(root, new THREE.BoxGeometry(0.75, 0.24, 0.75), baseMat, [0, 0.12, 0]);
+  addMesh(root, new THREE.BoxGeometry(0.82, 0.08, 0.82), frameMat, [0, 0.26, 0]);
+
+  const crystal = new THREE.Group();
+  crystal.position.set(0, 0.68, 0);
+  addMesh(crystal, new THREE.BoxGeometry(0.28, 0.28, 0.28), holoMat, [0, 0, 0], [0.5, 0.5, 0]);
+  root.add(crystal);
+
+  root.visible = !pickup.collected;
+  return { root, crystal };
+}
+
+function createHazardMesh(hazard: HazardZone): { root: THREE.Group; pulseRing: THREE.Mesh } {
+  const root = new THREE.Group();
+  root.name = hazard.id;
+  root.position.set(hazard.x, 0.05, hazard.z);
+
+  const discMat = new THREE.MeshBasicMaterial({
+    color: PALETTE.campEmber,
+    transparent: true,
+    opacity: 0.24,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  addMesh(
+    root,
+    new THREE.CircleGeometry(hazard.radius, 24),
+    discMat,
+    [0, 0, 0],
+    [-Math.PI / 2, 0, 0],
+    false
+  );
+
+  const outerRingMat = new THREE.MeshBasicMaterial({
+    color: PALETTE.dangerRed,
+    transparent: true,
+    opacity: 0.85,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  addMesh(
+    root,
+    new THREE.RingGeometry(hazard.radius - 0.15, hazard.radius, 24),
+    outerRingMat,
+    [0, 0.01, 0],
+    [-Math.PI / 2, 0, 0],
+    false
+  );
+
+  const pulseMat = new THREE.MeshBasicMaterial({
+    color: PALETTE.dangerRed,
+    transparent: true,
+    opacity: 0.65,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const pulseRing = addMesh(
+    root,
+    new THREE.RingGeometry(hazard.radius * 0.42, hazard.radius * 0.54, 24),
+    pulseMat,
+    [0, 0.02, 0],
+    [-Math.PI / 2, 0, 0],
+    false
+  );
+
+  return { root, pulseRing };
+}
+
+function createBeaconMesh(beacon: Beacon): { root: THREE.Group; diamond: THREE.Mesh } {
+  const root = new THREE.Group();
+  root.name = `beacon_${beacon.id}`;
+  root.position.set(beacon.x, 0, beacon.z);
+
+  const metalMat = makeFlatMat(PALETTE.botLight, { roughness: 0.45, metalness: 0.5 });
+  const darkMat = makeFlatMat(PALETTE.botDark, { roughness: 0.7 });
+  const beamMat = new THREE.MeshBasicMaterial({
+    color: PALETTE.techCyan,
+    transparent: true,
+    opacity: 0.26,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const diamondMat = makeFlatMat(PALETTE.techShield, {
+    emissive: PALETTE.techShield,
+    emissiveIntensity: 1.9,
+  });
+
+  addMesh(root, new THREE.CylinderGeometry(0.24, 0.38, 0.22, 6), darkMat, [0, 0.11, 0]);
+  addMesh(root, new THREE.CylinderGeometry(0.08, 0.14, 1.25, 6), metalMat, [0, 0.72, 0]);
+  addMesh(root, new THREE.CylinderGeometry(0.18, 0.18, 4.8, 12, 1, true), beamMat, [0, 2.45, 0], undefined, false);
+  const diamond = addMesh(root, new THREE.OctahedronGeometry(0.22, 0), diamondMat, [0, 1.58, 0]);
+
+  return { root, diamond };
+}
+
+function createEnemyGreybox(enemy: Enemy): {
+  root: THREE.Group;
+  alertRing: THREE.Mesh;
+  eyeMat: THREE.MeshStandardMaterial;
+} {
+  const root = new THREE.Group();
+  root.name = enemy.id;
+  root.position.set(enemy.x, 0, enemy.z);
+
+  const bodyMat = makeFlatMat(PALETTE.terrainDeep, { roughness: 0.6, metalness: 0.45 });
+  const plateMat = makeFlatMat(PALETTE.botDark, { roughness: 0.65, metalness: 0.35 });
+  const eyeMat = makeFlatMat(PALETTE.dangerRed, {
+    emissive: PALETTE.dangerRed,
+    emissiveIntensity: 1.8,
+  });
+
+  if (enemy.kind === "patrol") {
+    // Low-poly agile stalker
+    addMesh(root, new THREE.CylinderGeometry(0.18, 0.34, 0.45, 6), bodyMat, [0, 0.24, 0]);
+    addMesh(root, new THREE.BoxGeometry(0.62, 0.34, 0.64), plateMat, [0, 0.66, 0]);
+    addMesh(root, new THREE.ConeGeometry(0.22, 0.36, 4), bodyMat, [0, 0.98, -0.1], [-0.3, 0, 0]);
+    // Glowing red eyes facing +Z
+    addMesh(root, new THREE.BoxGeometry(0.14, 0.08, 0.06), eyeMat, [0.14, 0.68, 0.33]);
+    addMesh(root, new THREE.BoxGeometry(0.14, 0.08, 0.06), eyeMat, [-0.14, 0.68, 0.33]);
+  } else {
+    // Heavy Zone 3 Guardian
+    addMesh(root, new THREE.BoxGeometry(0.32, 0.55, 0.36), bodyMat, [0.34, 0.28, 0]);
+    addMesh(root, new THREE.BoxGeometry(0.32, 0.55, 0.36), bodyMat, [-0.34, 0.28, 0]);
+    addMesh(root, new THREE.BoxGeometry(0.95, 0.85, 0.82), plateMat, [0, 0.95, 0]);
+    addMesh(root, new THREE.BoxGeometry(0.34, 0.38, 0.48), bodyMat, [0.58, 1.15, 0.14]);
+    addMesh(root, new THREE.BoxGeometry(0.34, 0.38, 0.48), bodyMat, [-0.58, 1.15, 0.14]);
+    addMesh(root, new THREE.CylinderGeometry(0.18, 0.18, 0.14, 6), eyeMat, [0, 0.96, 0.42], [Math.PI / 2, 0, 0]);
+    addMesh(root, new THREE.BoxGeometry(0.42, 0.12, 0.1), eyeMat, [0, 1.28, 0.42]);
+  }
+
+  const alertRingMat = new THREE.MeshBasicMaterial({
+    color: PALETTE.dangerRed,
+    transparent: true,
+    opacity: 0.32,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const radius = enemy.kind === "guardian" ? 0.95 : 0.65;
+  const alertRing = addMesh(
+    root,
+    new THREE.RingGeometry(radius - 0.1, radius, 16),
+    alertRingMat,
+    [0, 0.06, 0],
+    [-Math.PI / 2, 0, 0],
+    false
+  );
+
+  return { root, alertRing, eyeMat };
+}
+
+interface TransientFx {
+  mesh: THREE.Mesh;
+  age: number;
+  duration: number;
+  maxScale: number;
+}
+
+export class WorldMesh {
+  public readonly root: THREE.Group;
+  private readonly dynamicLayer: THREE.Group;
+  private readonly boyGroup: THREE.Group;
+  private readonly flameA: THREE.Mesh;
+  private readonly flameB: THREE.Mesh;
+  private campfireGroup: THREE.Group;
+
+  private readonly lootMap = new Map<string, { root: THREE.Group; spinner: THREE.Object3D }>();
+  private readonly hardwareMap = new Map<string, { root: THREE.Group; crystal: THREE.Object3D }>();
+  private readonly hazardRings: Array<{ pulseRing: THREE.Mesh; phase: number }> = [];
+  private readonly beaconDiamonds: THREE.Mesh[] = [];
+  private readonly enemyMap = new Map<
+    string,
+    {
+      root: THREE.Group;
+      alertRing: THREE.Mesh;
+      eyeMat: THREE.MeshStandardMaterial;
+      lastX: number;
+      lastZ: number;
+    }
+  >();
+  private readonly transientFx: TransientFx[] = [];
+  private buildEpoch = 0;
+  private campUpgradePromise: Promise<void> = Promise.resolve();
+  private dynamicUpgradePromise: Promise<void> = Promise.resolve();
+
+  constructor() {
+    this.root = new THREE.Group();
+    this.root.name = "world_mesh_root";
+
+    this.dynamicLayer = new THREE.Group();
+    this.dynamicLayer.name = "world_dynamic_layer";
+    this.root.add(this.dynamicLayer);
+
+    // Static Camp Shelter & Campfire
+    this.root.add(createShelterMesh());
+    const fire = createCampfireGreybox();
+    this.campfireGroup = fire.group;
+    this.flameA = fire.flameA;
+    this.flameB = fire.flameB;
+    this.root.add(this.campfireGroup);
+
+    this.boyGroup = createBoyGreybox();
+    this.boyGroup.position.set(-1.15, 0, 1.35);
+    this.boyGroup.rotation.y = 0.45;
+    this.root.add(this.boyGroup);
+
+    this.campUpgradePromise = this.tryUpgradeCampAssets();
+  }
+
+  public async waitForAssetUpgrades(): Promise<void> {
+    await Promise.all([this.campUpgradePromise, this.dynamicUpgradePromise]);
+  }
+
+  private async tryUpgradeCampAssets(): Promise<void> {
+    if (!(await hasExternalAssetManifest())) {
+      return;
+    }
+    const [boyGlb, fireGlb] = await Promise.all([
+      loadGltfAsset("boy_base"),
+      loadGltfAsset("camp_fire"),
+    ]);
+    if (boyGlb) {
+      const pos = this.boyGroup.position.clone();
+      const rot = this.boyGroup.rotation.clone();
+      const visible = this.boyGroup.visible;
+      this.boyGroup.clear();
+      this.boyGroup.add(boyGlb);
+      this.boyGroup.position.copy(pos);
+      this.boyGroup.rotation.copy(rot);
+      this.boyGroup.visible = visible;
+    }
+    if (fireGlb) {
+      this.root.remove(this.campfireGroup);
+      disposeTree(this.campfireGroup);
+      this.campfireGroup = fireGlb;
+      this.root.add(this.campfireGroup);
+    }
+  }
+
+  public setDayActorVisible(visible: boolean): void {
+    this.boyGroup.visible = visible;
+  }
+
+  public setBoyPose(x: number, z: number, rotY: number): void {
+    this.boyGroup.position.set(x, 0, z);
+    this.boyGroup.rotation.y = rotY;
+  }
+
+  public buildWorld(world: WorldState): void {
+    const epoch = ++this.buildEpoch;
+
+    // Dispose old dynamic meshes cleanly
+    while (this.dynamicLayer.children.length > 0) {
+      const child = this.dynamicLayer.children[0];
+      if (!child) break;
+      this.dynamicLayer.remove(child);
+      disposeTree(child);
+    }
+    this.lootMap.clear();
+    this.hardwareMap.clear();
+    this.hazardRings.length = 0;
+    this.beaconDiamonds.length = 0;
+    this.enemyMap.clear();
+
+    // 1. Terrain & Zone Rings
+    this.dynamicLayer.add(createTerrainMesh(world.campSafeRadius));
+
+    // 2. Obstacles
+    const obsAssets: Array<{ obs: Obstacle; node: THREE.Group }> = [];
+    for (const obs of world.obstacles) {
+      const node = createObstacleGreybox(obs);
+      this.dynamicLayer.add(node);
+      obsAssets.push({ obs, node });
+    }
+
+    // 3. Loot Nodes
+    for (const loot of world.lootNodes) {
+      const entry = createLootGreybox(loot);
+      this.dynamicLayer.add(entry.root);
+      this.lootMap.set(loot.id, entry);
+    }
+
+    // 4. Hardware Pickups
+    for (const pickup of world.hardwarePickups) {
+      const entry = createHardwarePickupMesh(pickup);
+      this.dynamicLayer.add(entry.root);
+      this.hardwareMap.set(pickup.id, entry);
+    }
+
+    // 5. Hazard Zones
+    world.hazards.forEach((hazard, index) => {
+      const entry = createHazardMesh(hazard);
+      this.dynamicLayer.add(entry.root);
+      this.hazardRings.push({ pulseRing: entry.pulseRing, phase: index * 1.1 });
+    });
+
+    // 6. Beacons
+    for (const beacon of world.beacons) {
+      const entry = createBeaconMesh(beacon);
+      this.dynamicLayer.add(entry.root);
+      this.beaconDiamonds.push(entry.diamond);
+    }
+
+    // 7. Enemies
+    for (const enemy of world.enemies) {
+      const entry = createEnemyGreybox(enemy);
+      this.dynamicLayer.add(entry.root);
+      this.enemyMap.set(enemy.id, {
+        ...entry,
+        lastX: enemy.x,
+        lastZ: enemy.z,
+      });
+    }
+
+    this.dynamicUpgradePromise = this.tryUpgradeDynamicAssets(epoch, obsAssets, world);
+  }
+
+  private async tryUpgradeDynamicAssets(
+    epoch: number,
+    obsAssets: Array<{ obs: Obstacle; node: THREE.Group }>,
+    world: WorldState
+  ): Promise<void> {
+    if (!(await hasExternalAssetManifest())) {
+      return;
+    }
+
+    for (const item of obsAssets) {
+      if (epoch !== this.buildEpoch) return;
+      const assetId = `prop_${item.obs.kind}`;
+      const glb = await loadGltfAsset(assetId);
+      if (glb && epoch === this.buildEpoch) {
+        glb.scale.setScalar(item.obs.radius);
+        item.node.clear();
+        item.node.add(glb);
+      }
+    }
+
+    for (const enemy of world.enemies) {
+      if (epoch !== this.buildEpoch) return;
+      const glb = await loadGltfAsset(`enemy_${enemy.kind}`);
+      const slot = this.enemyMap.get(enemy.id);
+      if (glb && slot && epoch === this.buildEpoch) {
+        slot.root.clear();
+        slot.root.add(glb);
+        slot.root.add(slot.alertRing);
+      }
+    }
+
+    for (const loot of world.lootNodes) {
+      if (epoch !== this.buildEpoch) return;
+      if (loot.tier >= 2) {
+        const glb = await loadGltfAsset("loot_core");
+        const slot = this.lootMap.get(loot.id);
+        if (glb && slot && epoch === this.buildEpoch) {
+          slot.spinner.clear();
+          slot.spinner.add(glb);
+        }
+      }
+    }
+  }
+
+  public setLootCollected(lootId: string, collected: boolean): void {
+    const entry = this.lootMap.get(lootId);
+    if (entry) {
+      entry.root.visible = !collected;
+    }
+  }
+
+  public resetWorldStates(world: WorldState): void {
+    for (const loot of world.lootNodes) {
+      const entry = this.lootMap.get(loot.id);
+      if (entry) {
+        entry.root.visible = !loot.collected;
+      }
+    }
+    for (const enemy of world.enemies) {
+      const entry = this.enemyMap.get(enemy.id);
+      if (entry) {
+        entry.root.position.set(enemy.x, 0, enemy.z);
+        entry.lastX = enemy.x;
+        entry.lastZ = enemy.z;
+      }
+    }
+  }
+
+  public updateEnemies(enemies: ReplayEnemy[]): void {
+    for (const enemy of enemies) {
+      const entry = this.enemyMap.get(enemy.id);
+      if (!entry) continue;
+
+      const dx = enemy.x - entry.lastX;
+      const dz = enemy.z - entry.lastZ;
+      if (Math.hypot(dx, dz) > 0.005) {
+        entry.root.rotation.y = Math.atan2(dx, dz);
+      }
+      entry.root.position.set(enemy.x, 0, enemy.z);
+      entry.lastX = enemy.x;
+      entry.lastZ = enemy.z;
+
+      const ringMat = entry.alertRing.material;
+      if (ringMat instanceof THREE.MeshBasicMaterial) {
+        ringMat.opacity = enemy.alert ? 0.85 : 0.25;
+        ringMat.color.setHex(enemy.alert ? PALETTE.dangerRed : PALETTE.campEmber);
+      }
+      entry.alertRing.scale.setScalar(enemy.alert ? 1.32 : 1.0);
+      entry.eyeMat.emissiveIntensity = enemy.alert ? 3.2 : 1.5;
+    }
+  }
+
+  public spawnEventEffect(event: ReplayEvent): void {
+    const colorMap: Record<ReplayEvent["type"], number> = {
+      hit: PALETTE.dangerRed,
+      loot: PALETTE.techCyan,
+      shield: PALETTE.techShield,
+      stun: PALETTE.campWarm,
+      hazard: PALETTE.campEmber,
+      retreat: PALETTE.botLight,
+      wrecked: PALETTE.campEmber,
+    };
+
+    const mat = new THREE.MeshBasicMaterial({
+      color: colorMap[event.type],
+      transparent: true,
+      opacity: 0.9,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.55, 18), mat);
+    mesh.position.set(event.x, 0.2, event.z);
+    mesh.rotation.x = -Math.PI / 2;
+    this.root.add(mesh);
+
+    this.transientFx.push({
+      mesh,
+      age: 0,
+      duration: 0.7,
+      maxScale: event.type === "stun" || event.type === "wrecked" ? 4.2 : 2.8,
+    });
+  }
+
+  public update(dt: number, elapsed: number): void {
+    // Campfire flame flicker
+    const flickerA = 1 + Math.sin(elapsed * 9.5) * 0.14 + Math.cos(elapsed * 15.2) * 0.08;
+    const flickerB = 1 + Math.cos(elapsed * 11.3) * 0.16;
+    this.flameA.scale.set(1, flickerA, 1);
+    this.flameB.scale.set(1, flickerB, 1);
+
+    // Loot bob & spin
+    let idx = 0;
+    for (const [, entry] of this.lootMap) {
+      if (entry.root.visible) {
+        entry.spinner.rotation.y = elapsed * 1.6 + idx * 0.8;
+        entry.spinner.position.y = 0.48 + Math.sin(elapsed * 2.5 + idx) * 0.08;
+      }
+      idx++;
+    }
+
+    // Hardware crystal float
+    for (const [, entry] of this.hardwareMap) {
+      if (entry.root.visible) {
+        entry.crystal.rotation.y = elapsed * 1.4;
+        entry.crystal.position.y = 0.68 + Math.sin(elapsed * 2.2) * 0.08;
+      }
+    }
+
+    // Hazard pulse rings
+    for (const haz of this.hazardRings) {
+      const wave = 0.75 + 0.55 * ((elapsed * 0.9 + haz.phase) % 1);
+      haz.pulseRing.scale.setScalar(wave);
+      const mat = haz.pulseRing.material;
+      if (mat instanceof THREE.MeshBasicMaterial) {
+        mat.opacity = Math.max(0.05, 0.75 * (1 - ((elapsed * 0.9 + haz.phase) % 1)));
+      }
+    }
+
+    // Beacon floating diamonds
+    this.beaconDiamonds.forEach((diamond, i) => {
+      diamond.rotation.y = elapsed * 1.8 + i;
+      diamond.position.y = 1.58 + Math.sin(elapsed * 2.6 + i) * 0.12;
+    });
+
+    // Transient event shockwaves
+    for (let i = this.transientFx.length - 1; i >= 0; i--) {
+      const fx = this.transientFx[i];
+      if (!fx) continue;
+      fx.age += dt;
+      const progress = fx.age / fx.duration;
+      if (progress >= 1) {
+        this.root.remove(fx.mesh);
+        fx.mesh.geometry.dispose();
+        if (fx.mesh.material instanceof THREE.Material) {
+          fx.mesh.material.dispose();
+        }
+        this.transientFx.splice(i, 1);
+      } else {
+        const scale = 1 + progress * fx.maxScale;
+        fx.mesh.scale.setScalar(scale);
+        const mat = fx.mesh.material;
+        if (mat instanceof THREE.MeshBasicMaterial) {
+          mat.opacity = 0.9 * (1 - progress);
+        }
+      }
+    }
+  }
+
+  public dispose(): void {
+    while (this.transientFx.length > 0) {
+      const fx = this.transientFx.pop();
+      if (fx) {
+        this.root.remove(fx.mesh);
+        fx.mesh.geometry.dispose();
+        if (fx.mesh.material instanceof THREE.Material) {
+          fx.mesh.material.dispose();
+        }
+      }
+    }
+    disposeTree(this.root);
+  }
+}
